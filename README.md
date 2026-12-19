@@ -10,6 +10,9 @@
 > - Don't want to risk your main account? Add a throwaway Google account as a family member of your Google AI Pro plan (family members share the plan's Gemini limits) and sign in with that account here.
 > - Use a different browser from your everyday one (for example Chromium or [Ardia](docs/setup.md#ardia) when you browse in Chrome), so the two don't interfere with each other.
 
+> **Windows?** This branch adds a native Windows port (no systemd, no bubblewrap). See
+> [WINDOWS.md](WINDOWS.md) for the full setup, the Gemini connector steps and the warnings.
+
 ## How it works
 
 ```
