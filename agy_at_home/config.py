@@ -25,12 +25,35 @@ def split_cmd(text: str) -> list[str]:
             for tok in shlex.split(text, posix=False)]
 
 
+def _windows_shim_exe(path: str) -> str:
+    """Unwrap an npm-style .cmd/.bat shim to the .exe it forwards to.
+
+    subprocess runs a .cmd through cmd.exe, which splits an argument at the first newline, so a
+    multi-line `keyboard inserttext` (the whole Gemini prompt) arrives truncated to its first line.
+    Calling the shim's real .exe directly keeps Windows' native argv, newlines and all.
+    """
+    if not path.lower().endswith((".cmd", ".bat")):
+        return path
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return path
+    base = os.path.dirname(path) + os.sep
+    for m in re.finditer(r'([^"\r\n]*?\.exe)', text, re.IGNORECASE):
+        cand = re.sub(r"%~dp0", lambda _m: base, m.group(1), flags=re.IGNORECASE).strip()
+        cand = os.path.normpath(cand)
+        if os.path.isfile(cand):
+            return cand
+    return path
+
+
 def resolve_exe(argv: list[str]) -> list[str]:
-    """On Windows, resolve a bare command name to the .exe/.cmd shim shutil.which finds."""
+    """On Windows, resolve a bare command name to the shim shutil.which finds, then unwrap a
+    .cmd/.bat shim to the .exe behind it (see _windows_shim_exe)."""
     if IS_WINDOWS and argv:
         found = shutil.which(os.path.expanduser(argv[0]))
         if found:
-            return [found, *argv[1:]]
+            return [_windows_shim_exe(found), *argv[1:]]
     return argv
 
 
