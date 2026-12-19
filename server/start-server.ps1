@@ -60,12 +60,22 @@ $proc = Start-Process -FilePath $python -ArgumentList "-I", (Join-Path $RepoRoot
     -WindowStyle Hidden -PassThru
 $proc.Id | Out-File -Encoding ascii $pidFile
 
-Start-Sleep -Seconds 6
-try {
-    $r = Invoke-WebRequest "http://127.0.0.1:$Port/health" -UseBasicParsing -TimeoutSec 5
-    Write-Host "Server up (pid $($proc.Id)): $($r.Content)"
-} catch {
-    Write-Host "Server did not answer on http://127.0.0.1:$Port/health (exit $($proc.HasExited)); see $log"
+# The venv's python.exe spawns the base interpreter as a child, so the server can take a few
+# seconds to bind. Poll instead of checking once, or the script reports a false failure.
+$up = $false
+for ($i = 0; $i -lt 30; $i++) {
+    Start-Sleep -Seconds 1
+    try {
+        $r = Invoke-WebRequest "http://127.0.0.1:$Port/health" -UseBasicParsing -TimeoutSec 3
+        Write-Host "Server up (pid $($proc.Id)): $($r.Content)"
+        $up = $true
+        break
+    } catch {
+        if ($proc.HasExited) { break }
+    }
+}
+if (-not $up) {
+    Write-Host "Server did not answer on http://127.0.0.1:$Port/health (exited=$($proc.HasExited)); see $log"
     if (Test-Path $log) { Get-Content $log | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" } }
     exit 1
 }
