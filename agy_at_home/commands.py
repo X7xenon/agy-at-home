@@ -1150,6 +1150,38 @@ def cmd_config(argv: list[str]) -> int:
 # ---------------------------------------------------------------- server
 
 
+def _server_passphrase(info: dict, rest: list[str]) -> int:
+    """Read or set the server passphrase. Unlike status/start/stop this needs no systemd, so it
+    works on Windows too (where the server is a plain process)."""
+    state_dir = config.server_state_dir(info)
+    pfile = state_dir / "passphrase"
+    if rest:
+        new_pass = rest[0]
+        state_dir.mkdir(parents=True, exist_ok=True)
+        if pfile.is_symlink():
+            print(f"agy-at-home server: refusing to write through symlink {pfile}", file=sys.stderr)
+            return 1
+        fd = os.open(pfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | config.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):  # Windows: no fchmod
+                pass
+            os.write(fd, new_pass.encode("utf-8"))
+        finally:
+            os.close(fd)
+        if system.IS_WINDOWS:
+            print("Passphrase saved. Restart the server to use it: server\\start-server.ps1")
+            return 0
+        return subprocess.run(["systemctl", "--user", "restart", info["unit"]]).returncode
+    try:
+        print(pfile.read_text(encoding="utf-8").strip())
+        return 0
+    except OSError as e:
+        print(f"agy-at-home server: can't read {pfile}: {e}", file=sys.stderr)
+        return 1
+
+
 def cmd_server(argv: list[str]) -> int:
     if not argv:
         print("usage: agy-at-home server status|start|stop|restart|logs|passphrase [NEW]", file=sys.stderr)
@@ -1157,6 +1189,16 @@ def cmd_server(argv: list[str]) -> int:
     sub, rest = argv[0], argv[1:]
     info = config.server_install()
     unit = info["unit"]
+    if sub == "passphrase":
+        return _server_passphrase(info, rest)
+    if system.IS_WINDOWS:
+        print(
+            "agy-at-home on Windows runs the MCP server as a plain process, not a systemd unit; "
+            "there is no `server status|start|stop|restart|logs`. Use server/start-server.ps1 and "
+            f"server/start-tunnel.ps1 (passphrase and state live in {config.server_state_dir(info)}).",
+            file=sys.stderr,
+        )
+        return 2
     tunnel = _tunnel_unit_name(unit)
     units = [unit] + (
         [tunnel]
@@ -1176,25 +1218,6 @@ def cmd_server(argv: list[str]) -> int:
     if sub == "logs":
         args = [a for u in units for a in ("-u", u)]
         return subprocess.run(["journalctl", "--user", *args, "-n", "60", "--no-pager", *rest]).returncode
-    if sub == "passphrase":
-        state_dir = config.server_state_dir(info)
-        pfile = state_dir / "passphrase"
-        if rest:
-            new_pass = rest[0]
-            state_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(pfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-                os.write(fd, new_pass.encode("utf-8"))
-            finally:
-                os.close(fd)
-            return subprocess.run(["systemctl", "--user", "restart", unit]).returncode
-        try:
-            print(pfile.read_text().strip())
-            return 0
-        except OSError as e:
-            print(f"agy-at-home server: can't read {pfile}: {e}", file=sys.stderr)
-            return 1
     print(f"unknown server command {sub!r}; choose status, start, stop, restart, logs or passphrase", file=sys.stderr)
     return 2
 

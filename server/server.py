@@ -23,6 +23,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -889,6 +890,13 @@ if FULL:
 
 if __name__ == "__main__":
     import uvicorn
+
+    if IS_WINDOWS:  # logs go to a redirected file whose default code page is cp1252; UTF-8 is safer
+        for _s in (sys.stdout, sys.stderr):
+            try:
+                _s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
     host = PUBLIC_URL.split("://", 1)[1].split("/", 1)[0]
     # Gemini caches MCP session IDs. When one has expired it gets a 404, reconnects without its

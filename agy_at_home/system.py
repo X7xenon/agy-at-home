@@ -37,6 +37,22 @@ MAX_PORT = 8891
 FUNNEL_HTTPS_PORTS = (443, 8443, 10000)
 
 
+def enable_utf8_stdio() -> None:
+    """Reconfigure the standard streams to UTF-8.
+
+    On Windows the console (and a redirected pipe or log file) defaults to a legacy code page like
+    cp1252, so printing box-drawing characters in the setup and connector output raises
+    UnicodeEncodeError. UTF-8 with errors="replace" makes the CLI and server safe on any code page.
+    """
+    if not IS_WINDOWS:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 @dataclasses.dataclass(frozen=True)
 class PortChoice:
     port: int            # the port to use

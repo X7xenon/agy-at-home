@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from agy_at_home import VERSION, acp, commands, config, doctor, runner, setup, uninstall
+from agy_at_home import VERSION, acp, commands, config, doctor, runner, setup, system, uninstall
 
 CLI_DOCS = "https://github.com/Wizhill05/agy-at-home/blob/main/docs/cli.md"
 
@@ -910,6 +910,7 @@ def _migrate_model_default() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    system.enable_utf8_stdio()
     args = sys.argv[1:] if argv is None else list(argv)
     if not args or args[0] in ("ask", "acp", "--acp", "status", "model", "config"):
         _migrate_model_default()

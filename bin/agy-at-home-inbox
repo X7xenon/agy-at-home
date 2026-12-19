@@ -19,6 +19,13 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+if sys.platform == "win32":  # the Windows console defaults to cp1252; UTF-8 output would crash
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 STATE_FOLDER = ".agy-at-home"
 MAX_WAIT = 90
 
