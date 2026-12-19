@@ -140,7 +140,7 @@ def doctor(live: bool = False) -> int:
     print(f"agy-at-home {VERSION} setup check   (guide: {docs})")
 
     r.section("agy-at-home")
-    if os.geteuid() == 0:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
         sudo_user = os.environ.get("SUDO_USER")
         fix = f"run without sudo (as {sudo_user}): agy-at-home doctor" if sudo_user else "run without sudo as your normal user"
         r.line("warn", "running as root — this checks root's files, not yours", fix)

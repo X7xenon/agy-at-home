@@ -1,0 +1,8 @@
+# Keep shell scripts LF even when a Windows checkout would otherwise make them CRLF:
+# Git Bash refuses to run a script whose shebang line ends in CR.
+*.sh text eol=lf
+bin/agy-at-home text eol=lf
+bin/agy-at-home-inbox text eol=lf
+bin/*.bash text eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

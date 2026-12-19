@@ -7,10 +7,25 @@ import re
 import shlex
 import signal
 import subprocess
+import tempfile
 import urllib.request
 from pathlib import Path
 
 from agy_at_home import config
+
+IS_WINDOWS = os.name == "nt"
+
+
+def _detached() -> dict:
+    """subprocess flags that put the child in its own process group/session."""
+    return ({"creationflags": 0x00000008 | 0x00000200} if IS_WINDOWS else {"start_new_session": True})
+
+
+def _helper_cwd() -> str:
+    """A neutral working directory for helper programs (agent-browser, ardia)."""
+    if IS_WINDOWS:
+        return tempfile.gettempdir()
+    return "/tmp"
 
 EXIT_HINTS = {
     1: "timeout, browser or account error",
@@ -28,6 +43,8 @@ SCOPE_NOTE = (
     "earlier question's limits in this session.)\n\n"
 )
 ABS_PATH = re.compile(r"(?<![\w.~-])(/[\w.@+-]+(?:/[\w.@+-]+)*)")
+# Windows: C:\folder\file or C:/folder/file (drive-letter paths in a command)
+ABS_WIN_PATH = re.compile(r"(?<![\w])([A-Za-z]:[\\/][^\s\"'|;&<>]*[^\\/\s\"'|;&<>])")
 
 
 # bridge.py reads its settings when imported, so import it only after config.py has loaded the config file.
@@ -164,7 +181,7 @@ def close_tab(session: Session) -> None:
     try:
         subprocess.run(
             [*config.AGENT_BROWSER, "--session", bsess, "--cdp", str(config.CDP_PORT), "--pin-tab", "tab", "close"],
-            capture_output=True, timeout=30, cwd="/tmp", env=env,
+            capture_output=True, timeout=30, cwd=_helper_cwd(), env=env,
         )
         config.debug(f"closed pinned tab of {bsess}")
     except (OSError, subprocess.SubprocessError) as e:
@@ -175,13 +192,13 @@ def _close_ardia_tabs(session: Session, env: dict[str, str]) -> None:
     """Ardia: `ardia browse close` closes only the tabs this folder's session opened."""
     from agy_at_home import bridge
     bsess = _browser_session(Path(session.cwd))
-    cmd = [*shlex.split(env.get("AGY_AT_HOME_ARDIA") or "ardia"), "browse"]
+    cmd = [*config.split_cmd(env.get("AGY_AT_HOME_ARDIA") or "ardia"), "browse"]
     if not any(a == "--port" or a.startswith("--port=") for a in cmd):
         dd = bridge.ardia_data_dir(env)
         if dd:
             cmd += ["--data-dir", dd]
     try:
-        subprocess.run([*cmd, "--session", bsess, "close"], capture_output=True, timeout=30, cwd="/tmp",
+        subprocess.run([*cmd, "--session", bsess, "close"], capture_output=True, timeout=30, cwd=_helper_cwd(),
                        env={k: v for k, v in env.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")})
         config.debug(f"closed Ardia tabs of {bsess}")
     except (OSError, subprocess.SubprocessError) as e:
@@ -194,12 +211,38 @@ def evidence_paths(rec: dict) -> list[str]:
     sandboxed = config.sandbox_root() is not None   # there, relative paths are relative to /workspace
     out = [v for k in ("path", "cwd") if isinstance(v := a.get(k), str) and (v.startswith("/") or sandboxed)]
     if isinstance(a.get("command"), str):
-        out += ABS_PATH.findall(a["command"])
+        out += ABS_PATH.findall(a["command"]) if not IS_WINDOWS else ABS_WIN_PATH.findall(a["command"])
     return [os.path.normpath(config.to_host_path(x)) for x in out]
 
 
 def under(path: str, root: str) -> bool:
+    """True if path is root or inside it (case-insensitive where the filesystem is)."""
+    if IS_WINDOWS:
+        low, lowroot = path.lower(), root.rstrip("\\/").lower()
+        return low == lowroot or low.startswith(lowroot + "\\") or low.startswith(lowroot + "/")
     return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _pid_alive(pid: int) -> bool:
+    """True if the process is still running. On Windows os.kill(pid, 0) would end it, so the
+    Windows API answers instead."""
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(h)
+            return bool(ok) and code.value == 259
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
 
 def active_runs() -> dict[str, str]:
@@ -208,7 +251,8 @@ def active_runs() -> dict[str, str]:
     for f in config.ACTIVE_DIR.glob("*"):
         try:
             pid = int(f.name.split("-", 1)[0])
-            os.kill(pid, 0)
+            if not _pid_alive(pid):
+                raise ProcessLookupError(pid)
             runs[f.name] = os.path.normpath(f.read_text())
         except (ValueError, ProcessLookupError, PermissionError, OSError):
             f.unlink(missing_ok=True)
@@ -275,9 +319,12 @@ async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink:
 
 
 def cancel(session: Session) -> None:
-    """Cancel an in-flight turn by terminating the bridge's process group."""
+    """Cancel an in-flight turn by terminating the bridge's process tree."""
     if session.proc and session.proc.returncode is None:
         session.cancelled = True
+        if IS_WINDOWS:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(session.proc.pid)], capture_output=True)
+            return
         try:
             os.killpg(session.proc.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -328,9 +375,9 @@ async def _run(
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
         cwd=session.cwd,
         env=config.child_env(),     # settings changed since the client started us apply to this run
+        **_detached(),
     )
     session.proc = proc
     session.cancelled = False

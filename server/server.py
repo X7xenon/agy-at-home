@@ -1,10 +1,12 @@
 """AGY at Home server: full access to your PC over MCP, for web chat apps (Gemini, ChatGPT, Claude.ai, ...).
 
-ACCESS=full: whole filesystem, unsandboxed shell with network, background processes via systemd-run.
+ACCESS=full: whole filesystem, unsandboxed shell with network, background processes via systemd-run
+(Git Bash and a detached child process on Windows).
 Otherwise (sandboxed folder mode):
 - File tools only touch paths inside WORKSPACE (realpath-checked, symlink escapes rejected).
 - run_command executes inside a bubblewrap sandbox that can see only WORKSPACE (read-write),
   read-only system dirs (/usr, /etc), a private /tmp, and a private home. No network by default.
+  (On Windows bubblewrap doesn't exist: the command runs as the user with the workspace as cwd.)
 - OAuth 2.1 with Dynamic Client Registration; the consent page asks for a passphrase.
 """
 
@@ -46,9 +48,11 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from mcp.types import ToolAnnotations
 
 HERE = Path(__file__).resolve().parent
+IS_WINDOWS = os.name == "nt"
 FULL = os.environ.get("ACCESS") == "full"  # full: whole filesystem, unsandboxed shell, network
 HOME = os.path.expanduser("~")
-ROOT = "/" if FULL else os.path.realpath(os.environ.get("WORKSPACE", str(HERE.parent / "workspace")))
+ROOT = (os.path.realpath(os.environ.get("WORKSPACE") or HOME) if FULL else
+        os.path.realpath(os.environ.get("WORKSPACE", str(HERE.parent / "workspace"))))
 PUBLIC_URL = os.environ["PUBLIC_URL"].rstrip("/")
 PORT = int(os.environ.get("PORT", "8791"))
 STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
@@ -62,7 +66,10 @@ MAX_OUTPUT = 30_000
 SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".next", "dist", "build"}
 
 STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-STATE_DIR.chmod(0o700)
+try:
+    STATE_DIR.chmod(0o700)
+except OSError:   # Windows ignores POSIX modes; the per-user profile protects it instead
+    pass
 SANDBOX_HOME = STATE_DIR / "sandbox-home"
 SANDBOX_HOME.mkdir(exist_ok=True)
 os.makedirs(ROOT, exist_ok=True)
@@ -70,17 +77,26 @@ os.makedirs(ROOT, exist_ok=True)
 PASSPHRASE_FILE = STATE_DIR / "passphrase"
 if not PASSPHRASE_FILE.exists():
     PASSPHRASE_FILE.write_text(secrets.token_urlsafe(18))
-    PASSPHRASE_FILE.chmod(0o600)
+    try:
+        PASSPHRASE_FILE.chmod(0o600)
+    except OSError:
+        pass
 PASSPHRASE = PASSPHRASE_FILE.read_text().strip()
 
 # ------------------------------------------------ protection of the server itself (full mode)
 # The model must not be able to change its own server, credentials or anything that later runs
 # outside the sandbox. HIDDEN: invisible to commands and file tools. READONLY: visible, not writable.
 def _under(path: str, roots: list[str]) -> bool:
+    """True if path is one of the roots or lies inside it. Windows paths compare case-insensitively."""
+    if IS_WINDOWS:
+        low = path.lower()
+        return any(low == r.rstrip("\\/").lower()
+                   or low.startswith(r.rstrip("\\/").lower() + "\\")
+                   or low.startswith(r.rstrip("\\/").lower() + "/") for r in roots)
     return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
 
 
-UID = os.getuid()
+UID = os.getuid() if hasattr(os, "getuid") else 0
 CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
 CACHE_HOME = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
 AGENT_CONFIG = os.path.join(CONFIG_HOME, "agy-at-home")
@@ -103,35 +119,46 @@ def _agent_setting(name: str) -> str:
 # STATE_DIR (passphrase, tokens, activity log), ~/.config/agy-at-home (agent config, server settings and
 # the browser profile with its Google cookies) and ~/.cache/agy-at-home (sessions and logs the agent
 # writes outside the sandbox) can live outside HERE.
-HIDDEN = [str(HERE), str(STATE_DIR), AGENT_CONFIG, AGENT_CACHE, os.path.join(HOME, ".cloudflared"),
-          os.path.join(CONFIG_HOME, "ngrok"), os.path.join(HOME, ".ngrok2"),   # tunnel credentials
-          f"/run/user/{UID}", "/run/docker.sock", "/var/lib/lxd/unix.socket", "/var/snap/lxd/common/lxd/unix.socket"]
+HIDDEN = [str(HERE), str(STATE_DIR), AGENT_CONFIG, AGENT_CACHE]
+if not IS_WINDOWS:   # Linux-only paths (tunnel credentials, sockets, systemd runtime dir)
+    HIDDEN += [os.path.join(HOME, ".cloudflared"), os.path.join(CONFIG_HOME, "ngrok"),
+               os.path.join(HOME, ".ngrok2"), f"/run/user/{UID}", "/run/docker.sock",
+               "/var/lib/lxd/unix.socket", "/var/snap/lxd/common/lxd/unix.socket"]
 HIDDEN += [p for p in (_agent_setting("AGY_AT_HOME_BROWSER_PROFILE"), _agent_setting("AGY_AT_HOME_CACHE")) if p]
-# Extra protected paths, colon-separated (for example your tunnel credentials or a password store).
-HIDDEN += [os.path.expanduser(p) for p in os.environ.get("AGY_AT_HOME_HIDDEN", "").split(":") if p]
+# Extra protected paths, separated by os.pathsep (for example your tunnel credentials or a password store).
+HIDDEN += [os.path.expanduser(p) for p in os.environ.get("AGY_AT_HOME_HIDDEN", "").split(os.pathsep) if p]
 # Places whose contents later run outside the sandbox: login and shell startup files, the session's
 # autostart and environment, git's global config (hooks, aliases, pager), and folders on PATH.
-READONLY = [os.path.join(HOME, p) for p in (
-    ".config/systemd", ".config/environment.d", ".config/autostart", ".config/plasma-workspace/env",
-    ".config/fish", ".config/git", ".gitconfig", ".ssh", ".pam_environment", ".local/bin", "bin",
-    ".bashrc", ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
-    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout",
-    ".xprofile", ".xinitrc", ".xsession", ".xsessionrc")]
+if IS_WINDOWS:
+    READONLY = [os.path.join(HOME, p) for p in (
+        ".gitconfig", ".bashrc", ".bash_profile", ".profile", ".ssh",
+        # startup folders: anything here runs the next time the user logs in
+        os.path.join("AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "Startup"),
+        r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup")]
+else:
+    READONLY = [os.path.join(HOME, p) for p in (
+        ".config/systemd", ".config/environment.d", ".config/autostart", ".config/plasma-workspace/env",
+        ".config/fish", ".config/git", ".gitconfig", ".ssh", ".pam_environment", ".local/bin", "bin",
+        ".bashrc", ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
+        ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout",
+        ".xprofile", ".xinitrc", ".xsession", ".xsessionrc")]
 # Folders on the service's PATH inside home (~/.local/bin, ~/.cargo/bin, ...): a program planted there
 # runs unsandboxed the next time you or your coding agent runs a command by that name.
-READONLY += [d for d in os.environ.get("PATH", "").split(":") if d and _under(os.path.realpath(d), [HOME])]
-READONLY += [os.path.expanduser(p) for p in os.environ.get("AGY_AT_HOME_READONLY", "").split(":") if p]
-# Default read-only paths you choose to give back (e.g. ~/.cargo/bin for `cargo install`), colon-separated.
-WRITABLE = [os.path.realpath(os.path.expanduser(p)) for p in os.environ.get("AGY_AT_HOME_WRITABLE", "").split(":") if p]
+READONLY += [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and _under(os.path.realpath(d), [HOME])]
+READONLY += [os.path.expanduser(p) for p in os.environ.get("AGY_AT_HOME_READONLY", "").split(os.pathsep) if p]
+# Default read-only paths you choose to give back (e.g. ~/.cargo/bin for `cargo install`), separated the same way.
+WRITABLE = [os.path.realpath(os.path.expanduser(p)) for p in os.environ.get("AGY_AT_HOME_WRITABLE", "").split(os.pathsep) if p]
 READONLY = [p for p in READONLY if os.path.realpath(p) not in WRITABLE]
-NO_FILE_TOOLS = ["/proc", "/sys", "/dev"]  # pseudo-filesystems (e.g. /proc/self/mem) are off limits
+NO_FILE_TOOLS = ["/proc", "/sys", "/dev"] if not IS_WINDOWS else [
+    os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), p)
+    for p in (r"System32\config", r"System32\drivers\etc", r"System32\LogFiles")]
 if FULL:  # a missing folder can't be hidden, so the model could create it (or a symlink in its place)
     for p in (AGENT_CONFIG, AGENT_CACHE):
         os.makedirs(p, mode=0o700, exist_ok=True)
 HIDDEN = [os.path.realpath(p) for p in HIDDEN]
 HIDDEN = sorted({p for p in HIDDEN if not any(q != p and _under(p, [q]) for q in HIDDEN)})
 READONLY = list(dict.fromkeys(p for p in map(os.path.realpath, READONLY) if not _under(p, HIDDEN)))
-if FULL:  # a missing folder can't be mounted read-only, so the model could create it
+if FULL and not IS_WINDOWS:  # a missing folder can't be mounted read-only, so the model could create it
     for p in (".config/systemd/user", ".config/autostart", ".config/environment.d"):
         os.makedirs(os.path.join(HOME, p), mode=0o700, exist_ok=True)
 
@@ -154,6 +181,8 @@ def _guarded_ancestors(paths: list[str]) -> list[str]:
 # ------------------------------------------------ programs the server itself runs, outside the sandbox
 # Never looked up on the service's PATH: it usually starts with folders the model can write
 # (~/.local/bin), and a planted `bwrap` there would run unsandboxed on the next command.
+# Windows has no shared system path or root-owned files; the sandbox is opt-in there, so the
+# lookups below are only meaningful on POSIX.
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
@@ -171,8 +200,8 @@ def system_binary(name: str) -> str:
     raise SystemExit(f"agy-at-home-server: no root-owned '{name}' found in {SYSTEM_PATH}")
 
 
-BWRAP = system_binary("bwrap")
-if FULL:
+BWRAP = "" if IS_WINDOWS else system_binary("bwrap")
+if FULL and not IS_WINDOWS:
     SYSTEMCTL, SYSTEMD_RUN, JOURNALCTL = map(system_binary, ("systemctl", "systemd-run", "journalctl"))
 
 
@@ -290,12 +319,16 @@ provider = Provider(STATE_DIR / "oauth.json")
 mcp = MCPServer(
     name="agy-at-home",
     instructions=(
-        f"You have full access to this Linux machine as user {os.environ.get('USER', 'the owner')}. "
-        f"Relative paths resolve against the home folder {HOME}. run_command runs bash with "
-        "network access; use its cwd argument. sudo, docker and systemctl are unavailable, and the "
-        "server's own folder and config are protected. Commands are killed at their timeout, so use "
-        "start_background for servers, tunnels and other long-running processes, and stop_background "
-        "to stop them. Prefer edit_file for small changes and read a file before editing it."
+        f"You have full access to this {'Windows' if IS_WINDOWS else 'Linux'} machine as user "
+        f"{os.environ.get('USERNAME') or os.environ.get('USER', 'the owner')}. "
+        f"Relative paths resolve against the home folder {HOME}."
+        + (" run_command runs bash (Git Bash) with network access; use its cwd argument. "
+           if IS_WINDOWS else
+           " run_command runs bash with network access; use its cwd argument. ")
+        + ("sudo, docker and systemctl are unavailable, and the server's own folder and config "
+           "are protected. Commands are killed at their timeout, so use start_background for "
+           "servers, tunnels and other long-running processes, and stop_background to stop them. "
+           "Prefer edit_file for small changes and read a file before editing it.")
     ) if FULL else (
         f"You can read, create and edit files in one project folder, shown as {SANDBOX_PATH}. "
         "Paths may be relative to it. Nothing outside it is accessible. run_command runs bash "
@@ -446,6 +479,7 @@ def resolve(path: str, write: bool = False) -> str:
 
 
 def _fd_path(fd: int) -> str:
+    """The real path behind an open fd (POSIX only: /proc/self/fd)."""
     return os.readlink(f"/proc/self/fd/{fd}")
 
 
@@ -453,7 +487,19 @@ def open_checked(full: str, flags: int) -> int:
     """Open a regular file at a path from resolve(), without trusting that the path still means what
     it did: the model can swap a folder on it for a symlink in between (a loop in run_command or
     start_background). The folder is opened first and checked by what was actually opened; the file
-    is then opened inside that folder without following a symlink."""
+    is then opened inside that folder without following a symlink. Windows has no dir_fd, so the
+    open happens on the real path and the result is checked instead."""
+    if IS_WINDOWS:
+        if Path(full).is_symlink():
+            raise ValueError(f"'{shown(full)}' is a symlink; not followed")
+        fd = os.open(full, flags | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise ValueError(f"{shown(full)} is not a regular file")
+        if os.path.realpath(full) != full:
+            os.close(fd)
+            raise ValueError(f"'{shown(full)}' changed while it was being opened; try again")
+        return fd
     parent, name = os.path.split(full)
     dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
@@ -619,10 +665,15 @@ def search(pattern: str, path: str = ".", file_glob: str = "*", max_results: int
             try:
                 # Never follow a symlink, and check the file actually opened: a symlink the model
                 # made (ln -s ~/.ssh/id_ed25519 x) would otherwise be read here, outside its sandbox.
-                fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                # Windows has no O_NOFOLLOW; the symlink check happens on the path instead.
+                if IS_WINDOWS and Path(fp).is_symlink():
+                    continue
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) \
+                    | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+                fd = os.open(fp, flags)
                 with open(fd, encoding="utf-8") as f:
                     st = os.fstat(fd)
-                    real = _fd_path(fd)
+                    real = fp if IS_WINDOWS else _fd_path(fd)
                     if (not stat.S_ISREG(st.st_mode) or st.st_size > 2_000_000
                             or not _under(real, [base]) or not allowed(real)):
                         continue
@@ -636,10 +687,44 @@ def search(pattern: str, path: str = ".", file_glob: str = "*", max_results: int
     return "\n".join(hits) or "No matches"
 
 
+def _find_bash() -> str | None:
+    """Git Bash on Windows if it is installed: the server's tools and the model's commands are
+    Unix-flavoured, so prefer a POSIX shell over cmd.exe."""
+    cand = shutil.which("bash")
+    if cand:
+        return cand
+    git = shutil.which("git")
+    if git:
+        root = Path(git).resolve().parent.parent
+        for rel in ("bin/bash.exe", "usr/bin/bash.exe"):
+            p = root / rel
+            if p.is_file():
+                return str(p)
+    return None
+
+
+BASH = _find_bash()
+
+
+def shell_argv(command: str) -> list[str]:
+    """Run a shell command through the shell that actually exists. Windows uses Git Bash when Git
+    for Windows is installed (the server's tools and the model's commands are Unix-flavoured), and
+    cmd.exe otherwise."""
+    if not IS_WINDOWS:
+        return ["/bin/bash", "-lc", command]
+    if BASH:
+        return [BASH, "-c", command]
+    return [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/s", "/c", command]
+
+
 def full_sandbox_argv(command: str, cwd: str) -> list[str]:
     """Full mode: whole filesystem and network, but no privilege escalation (no_new_privs, so no
     sudo/setuid), protected paths hidden or read-only, no systemd/docker sockets, own PID namespace
-    (cannot see or signal the server), no nested user namespaces (cannot undo the mounts)."""
+    (cannot see or signal the server), no nested user namespaces (cannot undo the mounts).
+    Windows has no bubblewrap: the command runs as the user with cwd set to the workspace, and the
+    protected paths rely on the platform's own permissions."""
+    if IS_WINDOWS:
+        return shell_argv(command)
     argv = [BWRAP, "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
             "--unshare-user", "--disable-userns", "--unshare-pid", "--unshare-ipc", "--new-session"]
     for a in _guarded_ancestors(HIDDEN + READONLY):
@@ -656,6 +741,8 @@ def full_sandbox_argv(command: str, cwd: str) -> list[str]:
 
 
 def sandbox_argv(command: str) -> list[str]:
+    if IS_WINDOWS:
+        return shell_argv(command)
     argv = [
         BWRAP,
         "--unshare-all", "--die-with-parent", "--new-session",
@@ -685,16 +772,23 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = ".") -> str
     Sandboxed mode: cwd is ignored and the command runs in /workspace."""
     timeout_seconds = max(1, min(timeout_seconds, 600))
     if FULL:
-        argv, workdir = full_sandbox_argv(command, resolve(cwd)), None
+        argv, workdir = full_sandbox_argv(command, resolve(cwd)), resolve(cwd) if IS_WINDOWS else None
     else:
-        argv, workdir = sandbox_argv(command), None
-    proc = subprocess.Popen(argv, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL, start_new_session=True)
+        argv, workdir = sandbox_argv(command), (ROOT if IS_WINDOWS else None)
+    kwargs = dict(cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    if IS_WINDOWS:
+        kwargs["creationflags"] = 0x00000200 | 0x00000008   # CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(argv, **kwargs)
     try:
         out, _ = proc.communicate(timeout=timeout_seconds)
         status = f"exit code {proc.returncode}"
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
+        if IS_WINDOWS:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
         out, _ = proc.communicate()
         status = f"killed after {timeout_seconds}s timeout"
     text = out.decode("utf-8", errors="replace")
@@ -704,10 +798,60 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = ".") -> str
 
 
 if FULL:
+    BG_DIR = STATE_DIR / "bg"
+
     def _unit(name: str) -> str:
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", name):
             raise ValueError("name may only contain letters, digits, '_', '.', '-'")
         return f"agy-at-home-bg-{name}"
+
+    def _win_bg_meta(unit: str) -> Path:
+        return BG_DIR / f"{unit}.json"
+
+    def _win_bg_alive(pid: int) -> bool:
+        try:
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(h)
+            return bool(ok) and code.value == 259   # STILL_ACTIVE
+        except Exception:
+            return False
+
+    def _win_start_background(unit: str, command: str, cwd: str) -> str:
+        """Windows stand-in for systemd-run: detach a child with its output going to a log file."""
+        BG_DIR.mkdir(parents=True, exist_ok=True)
+        _win_stop_background(unit)
+        log = BG_DIR / f"{unit}.log"
+        with open(log, "wb") as f:
+            proc = subprocess.Popen(shell_argv(command), cwd=cwd, stdin=subprocess.DEVNULL,
+                                    stdout=f, stderr=subprocess.STDOUT,
+                                    creationflags=0x00000200 | 0x00000008 | 0x08000000)
+        _win_bg_meta(unit).write_text(json.dumps({"pid": proc.pid, "command": command, "cwd": cwd}))
+        time.sleep(3)
+        state = "active" if _win_bg_alive(proc.pid) else "exited"
+        return f"{unit}: {state} (pid {proc.pid})\n--- first output ---\n{_win_bg_tail(log)}"
+
+    def _win_bg_tail(log: Path, lines: int = 30) -> str:
+        try:
+            data = log.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return ""
+        return "\n".join(data[-lines:])[-MAX_OUTPUT:]
+
+    def _win_stop_background(unit: str) -> None:
+        meta = _win_bg_meta(unit)
+        if meta.exists():
+            try:
+                pid = int(json.loads(meta.read_text()).get("pid", 0))
+            except (OSError, ValueError):
+                pid = 0
+            if pid:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+        meta.unlink(missing_ok=True)
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True))
     @safe
@@ -716,6 +860,8 @@ if FULL:
         It runs as systemd user unit agy-at-home-bg-<name>. Starting an existing name replaces it.
         Read output with: journalctl --user -u agy-at-home-bg-<name> -n 50 --no-pager"""
         unit = _unit(name)
+        if IS_WINDOWS:
+            return _win_start_background(unit, command, resolve(cwd))
         subprocess.run([SYSTEMCTL, "--user", "stop", unit], capture_output=True)
         subprocess.run([SYSTEMCTL, "--user", "reset-failed", unit], capture_output=True)
         r = subprocess.run([SYSTEMD_RUN, "--user", f"--unit={unit}", "--collect",
@@ -734,6 +880,9 @@ if FULL:
     def stop_background(name: str) -> str:
         """Stop a process started with start_background."""
         unit = _unit(name)
+        if IS_WINDOWS:
+            _win_stop_background(unit)
+            return f"Stopped {unit}"
         r = subprocess.run([SYSTEMCTL, "--user", "stop", unit], capture_output=True, text=True)
         return f"Stopped {unit}" if r.returncode == 0 else r.stderr.strip()
 

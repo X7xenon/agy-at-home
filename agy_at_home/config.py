@@ -3,12 +3,37 @@
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 DOCS = "https://github.com/Wizhill05/agy-at-home/blob/main/docs/setup.md"
+IS_WINDOWS = os.name == "nt"
+# POSIX-only open flags; harmless zero values on Windows.
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+O_BINARY = getattr(os, "O_BINARY", 0) if IS_WINDOWS else 0
+
+
+def split_cmd(text: str) -> list[str]:
+    """Split a command setting, keeping Windows backslashes intact."""
+    if not IS_WINDOWS:
+        return shlex.split(text)
+    return [tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "'\"" else tok
+            for tok in shlex.split(text, posix=False)]
+
+
+def resolve_exe(argv: list[str]) -> list[str]:
+    """On Windows, resolve a bare command name to the .exe/.cmd shim shutil.which finds."""
+    if IS_WINDOWS and argv:
+        found = shutil.which(os.path.expanduser(argv[0]))
+        if found:
+            return [found, *argv[1:]]
+    return argv
+
+
 CONFIG = Path(
     os.environ.get("AGY_AT_HOME_CONFIG")
     or Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "agy-at-home/config"
@@ -32,7 +57,10 @@ def read_env_file(path: Path) -> dict[str, str]:
         if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
             v = v[1:-1]
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
-            out[k] = os.path.expandvars(":".join(os.path.expanduser(x) for x in v.split(":")))
+            # PATH-like settings are separated by os.pathsep (':' on POSIX, ';' on Windows).
+            # Splitting on ':' on Windows would cut drive letters such as C:\folder in half.
+            out[k] = os.pathsep.join(os.path.expandvars(os.path.expanduser(x))
+                                     for x in v.split(os.pathsep))
     return out
 
 
@@ -62,11 +90,11 @@ FALLBACK_MODEL = "best"
 _raw_model = os.environ.get("AGY_AT_HOME_MODEL", FALLBACK_MODEL).strip().lower()
 DEFAULT_MODEL = _raw_model if _raw_model in VALID_MODELS else FALLBACK_MODEL
 CDP_PORT = os.environ.get("AGY_AT_HOME_CDP_PORT", "9226")
-AGENT_BROWSER = shlex.split(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser"))
+AGENT_BROWSER = resolve_exe(split_cmd(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser")))
 
 _DEFAULT_BRIDGE = [sys.executable, "-I", str(Path(__file__).resolve().parent / "bridge.py")]
 BRIDGE_CMD = (
-    shlex.split(os.environ["AGY_AT_HOME_BRIDGE"])
+    resolve_exe(split_cmd(os.environ["AGY_AT_HOME_BRIDGE"]))
     if os.environ.get("AGY_AT_HOME_BRIDGE")
     else _DEFAULT_BRIDGE
 )
@@ -87,7 +115,7 @@ def write_private(path: Path, text: str) -> None:
     """Replace a file atomically. os.replace swaps the name itself, so a symlink there is replaced, not followed."""
     private_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_BINARY, 0o600)
     try:
         os.write(fd, text.encode())
     finally:
@@ -97,7 +125,7 @@ def write_private(path: Path, text: str) -> None:
 
 def append_private(path: Path, text: str) -> None:
     private_dir(path.parent)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_BINARY, 0o600)
     try:
         os.write(fd, text.encode())
     finally:
@@ -248,8 +276,8 @@ def to_model_path(host: str) -> str | None:
     host = os.path.realpath(host)
     if host == root:
         return SANDBOX_PATH
-    if host.startswith(root + "/"):
-        return SANDBOX_PATH + host[len(root):]
+    if host.startswith(root.rstrip("\\/") + os.sep):
+        return SANDBOX_PATH + "/" + host[len(root.rstrip("\\/")) + 1:].replace(os.sep, "/")
     return None
 
 
@@ -259,7 +287,8 @@ def to_host_path(path: str) -> str:
     if root is None:
         return path
     if path == SANDBOX_PATH or path.startswith(SANDBOX_PATH + "/"):
-        return root + path[len(SANDBOX_PATH):]
+        rel = path[len(SANDBOX_PATH):].lstrip("/")
+        return os.path.join(root, *rel.split("/")) if rel else root
     if not path.startswith("/"):
         return os.path.join(root, path)
     return path

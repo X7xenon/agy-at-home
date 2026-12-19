@@ -7,7 +7,10 @@ The model runs these through the connector's run_command:
 Waiting blocks for up to ~90 seconds and prints the next unanswered question from
 <project>/.agy-at-home/questions/, or NO_QUESTION, or SESSION_OVER once the session window closes.
 """
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: use msvcrt.locking instead
+    fcntl = None
 import json
 import os
 import re
@@ -23,8 +26,30 @@ MAX_WAIT = 90
 @contextmanager
 def locked(d: Path):
     with open(d / ".bridge.lock", "a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        yield
+        if fcntl is not None:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+            return
+        import msvcrt
+        f.seek(0, os.SEEK_END)
+        if f.tell() == 0:
+            f.write(" ")
+            f.flush()
+        f.seek(0)
+        while True:
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def load(d: Path) -> dict:

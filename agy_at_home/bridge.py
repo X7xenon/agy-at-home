@@ -52,7 +52,6 @@ you wait for DIR/.agy-at-home/answers/qN.md yourself.
 """
 import argparse
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -63,11 +62,150 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows: file locks and open flags below have Windows substitutes
+    fcntl = None  # type: ignore[assignment]
+
+IS_WINDOWS = os.name == "nt"
+# POSIX-only open flags; zero on Windows, where these protections don't exist.
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_BINARY = getattr(os, "O_BINARY", 0)
+# subprocess flags that detach a child on POSIX / Windows
+DETACHED = ({"start_new_session": True} if not IS_WINDOWS
+            else {"creationflags": 0x00000008 | 0x00000200})
+
+
+def _cmdline(text: str) -> list[str]:
+    """Split a command-line setting, keeping Windows backslashes intact."""
+    if not IS_WINDOWS:
+        return shlex.split(text)
+    return [tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "'\"" else tok
+            for tok in shlex.split(text, posix=False)]
+
+
+def resolve_exe(argv: list[str]) -> list[str]:
+    """On Windows, resolve a bare command name to the .exe/.cmd shim shutil.which finds."""
+    if IS_WINDOWS and argv:
+        found = shutil.which(os.path.expanduser(argv[0]))
+        if found:
+            return [found, *argv[1:]]
+    return argv
+
+
+def shell_argv(command: str) -> list[str]:
+    """Route a shell command through the shell that is actually installed. On Windows that is
+    Git Bash when Git for Windows is installed (the bridge's own commands, the inbox helper and
+    the model's run_command all use Unix syntax), and cmd.exe otherwise."""
+    if not IS_WINDOWS:
+        return ["/bin/bash", "-lc", command]
+    bash = windows_bash()
+    if bash:
+        return [bash, "-c", command]
+    comspec = os.environ.get("COMSPEC") or "cmd.exe"
+    return [comspec, "/d", "/s", "/c", command]
+
+
+def windows_bash() -> str | None:
+    """Path of a Git Bash (or any POSIX bash) available on this machine, else None (cached)."""
+    global _BASH
+    if _BASH is _GLOBAL_UNSET:
+        found = None
+        for cand in (os.environ.get("AGY_AT_HOME_BASH"), os.environ.get("BASH")):
+            if cand and os.path.isfile(cand):
+                found = cand
+                break
+        if not found:
+            found = shutil.which("bash")
+        if not found:
+            # Git for Windows installs bash next to git.exe (<root>/cmd/git.exe, <root>/bin/bash.exe).
+            git = shutil.which("git")
+            if git:
+                root = Path(git).resolve().parent.parent
+                for rel in ("bin/bash.exe", "usr/bin/bash.exe"):
+                    cand = root / rel
+                    if cand.is_file():
+                        found = str(cand)
+                        break
+        if not found:
+            for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                         os.environ.get("LOCALAPPDATA"), r"C:\Program Files\Git"):
+                if not root:
+                    continue
+                cand = Path(root) / "Git/bin/bash.exe"
+                if cand.is_file():
+                    found = str(cand)
+                    break
+        _BASH = found
+    return _BASH
+
+
+_GLOBAL_UNSET = object()
+_BASH: object = _GLOBAL_UNSET
+_TMP = (tempfile.gettempdir() if IS_WINDOWS else "/tmp")   # neutral cwd for helper programs
+
+
+def pid_alive(pid: int) -> bool:
+    """True if a process with this pid is running (POSIX signal 0, or the Windows API).
+    On Windows os.kill(pid, 0) would terminate the process, so use OpenProcess instead."""
+    if pid <= 0:
+        return False
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(h)
+            return bool(ok) and code.value == 259   # STILL_ACTIVE
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+@contextmanager
+def file_lock(f):
+    """Exclusive cross-process lock on an open file (flock / msvcrt.locking)."""
+    if fcntl is not None:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+        return
+    import msvcrt
+    f.seek(0, os.SEEK_END)
+    if f.tell() == 0:
+        f.write(" ")
+        f.flush()
+    f.seek(0)
+    while True:
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            break
+        except OSError:
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 STATE_FOLDER = ".agy-at-home"
 def profile_dir() -> Path:
@@ -80,9 +218,9 @@ def profile_dir() -> Path:
 
 CDP_PORT = int(os.environ.get("AGY_AT_HOME_CDP_PORT", "9226"))
 PROFILE = profile_dir()
-BROWSER_ARGS = shlex.split(os.environ.get("AGY_AT_HOME_BROWSER_ARGS", ""))
-AGENT_BROWSER = shlex.split(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser"))
-ARDIA = shlex.split(os.environ.get("AGY_AT_HOME_ARDIA", "ardia"))
+BROWSER_ARGS = _cmdline(os.environ.get("AGY_AT_HOME_BROWSER_ARGS", ""))
+AGENT_BROWSER = resolve_exe(_cmdline(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser")))
+ARDIA = resolve_exe(_cmdline(os.environ.get("AGY_AT_HOME_ARDIA", "ardia")))
 ACCOUNT = os.environ.get("AGY_AT_HOME_ACCOUNT", "")
 CONNECTOR = os.environ.get("AGY_AT_HOME_CONNECTOR", "AGY at Home")   # the connector's menu item
 CONNECTOR_TYPED = "@" + (CONNECTOR.split()[0] if CONNECTOR.split() else CONNECTOR)
@@ -155,7 +293,7 @@ BROWSER_LOG = CACHE_DIR / "browser.log"
 def _browser_log() -> int:
     """The browser's stderr log, in our private cache folder; never opened through a symlink."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return os.open(BROWSER_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    return os.open(BROWSER_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_BINARY, 0o600)
 
 
 BROWSER_CANDIDATES = (
@@ -171,20 +309,53 @@ BROWSER_CANDIDATES = (
     "vivaldi-stable",
 )
 
+# Windows installs browsers outside PATH under these standard locations.
+_WIN_BROWSER_RELATIVE = (
+    r"Google\Chrome\Application\chrome.exe",
+    r"Google\Chrome Beta\Application\chrome.exe",
+    r"Chromium\Application\chrome.exe",
+    r"BraveSoftware\Brave-Browser\Application\brave.exe",
+    r"Microsoft\Edge\Application\msedge.exe",
+    r"Vivaldi\Application\vivaldi.exe",
+)
+
+
+def _windows_browser_candidates() -> list[str]:
+    roots = [os.environ.get("LOCALAPPDATA"), os.environ.get("PROGRAMFILES"),
+             os.environ.get("PROGRAMFILES(X86)"), os.environ.get("PROGRAMW6432")]
+    out: list[str] = []
+    for root in roots:
+        if not root:
+            continue
+        for rel in _WIN_BROWSER_RELATIVE:
+            cand = os.path.join(root, rel)
+            if os.path.isfile(cand):
+                out.append(cand)
+    return out
+
+
+def _all_browser_candidates() -> list[str]:
+    if IS_WINDOWS:
+        return [*_windows_browser_candidates(),
+                *(p for n in BROWSER_CANDIDATES if (p := shutil.which(n)))]
+    return [p for n in BROWSER_CANDIDATES if (p := shutil.which(n))]
+
 
 def browser_binary() -> str | None:
     configured = (os.environ.get("AGY_AT_HOME_BROWSER") or "").strip()
     if configured:
-        return shutil.which(os.path.expanduser(configured))
-    return next((p for n in BROWSER_CANDIDATES if (p := shutil.which(n))), None)
+        expanded = os.path.expanduser(configured)
+        if os.path.isfile(expanded):
+            return expanded
+        return shutil.which(expanded)
+    return next(iter(_all_browser_candidates()), None)
 
 
 def installed_browsers() -> list[str]:
     """Return distinct installed Chromium-based browsers in default search order."""
     found: list[str] = []
     seen: set[str] = set()
-    for name in BROWSER_CANDIDATES:
-        path = shutil.which(name)
+    for path in _all_browser_candidates():
         if not path:
             continue
         real = os.path.realpath(path)
@@ -211,7 +382,7 @@ def log(msg: str) -> None:
 
 
 def _dir(project: Path, *parts: str, create: bool = False) -> int:
-    fd = os.open(project, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    fd = os.open(project, os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
     try:
         for part in parts:
             if create:
@@ -220,7 +391,7 @@ def _dir(project: Path, *parts: str, create: bool = False) -> int:
                 except FileExistsError:
                     pass
             try:
-                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                nfd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=fd)
             except OSError as e:
                 if e.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise RuntimeError(f"{project / Path(*parts)} must be a plain folder, not a symlink or file; "
@@ -234,15 +405,42 @@ def _dir(project: Path, *parts: str, create: bool = False) -> int:
         raise
 
 
+def _mkdirs(project: Path, *parts: str) -> None:
+    """Create project/parts (Windows equivalent of _dir(..., create=True), which cannot use dir_fd)."""
+    p = Path(project)
+    for part in parts:
+        p = p / part
+        if p.is_symlink():
+            raise RuntimeError(f"{p} must be a plain folder, not a symlink; remove it and try again")
+        p.mkdir(exist_ok=True)
+        if not p.is_dir():
+            raise RuntimeError(f"{p} must be a plain folder, not a file; remove it and try again")
+
+
+def _plain(path: Path, what: str) -> Path:
+    """Windows guard for the POSIX O_NOFOLLOW checks: refuse a path that is a symlink."""
+    if path.is_symlink():
+        raise RuntimeError(f"{what} must not be a symlink; remove it and try again")
+    return path
+
+
 def read_in(project: Path, rel: str) -> str | None:
     """Text of project/rel, or None if it doesn't exist."""
+    if IS_WINDOWS:
+        p = Path(project).joinpath(*rel.split("/"))
+        if not p.exists():
+            return None
+        _plain(p, p)
+        if not p.is_file():
+            raise RuntimeError(f"{p} is not a regular file")
+        return p.read_text(encoding="utf-8", errors="replace")
     *dirs, name = rel.split("/")
     try:
         dfd = _dir(project, *dirs)
     except FileNotFoundError:
         return None
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+        fd = os.open(name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=dfd)
     except FileNotFoundError:
         return None
     except OSError as e:
@@ -258,6 +456,15 @@ def read_in(project: Path, rel: str) -> str | None:
 
 def write_in(project: Path, rel: str, text: str) -> None:
     """Atomically replace project/rel (a symlink in its place is replaced, not followed)."""
+    if IS_WINDOWS:
+        *dirs, name = rel.split("/")
+        _mkdirs(project, *dirs)
+        p = Path(project).joinpath(*rel.split("/"))
+        _plain(p, p)
+        tmp = p.with_name(f".{name}.{os.getpid()}.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, p)
+        return
     *dirs, name = rel.split("/")
     dfd = _dir(project, *dirs, create=True)
     try:
@@ -266,7 +473,7 @@ def write_in(project: Path, rel: str, text: str) -> None:
             os.unlink(tmp, dir_fd=dfd)
         except FileNotFoundError:
             pass
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=dfd)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644, dir_fd=dfd)
         with open(fd, "w", encoding="utf-8") as f:
             f.write(text)
         os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
@@ -276,6 +483,10 @@ def write_in(project: Path, rel: str, text: str) -> None:
 
 def unlink_in(project: Path, rel: str) -> None:
     *dirs, name = rel.split("/")
+    if IS_WINDOWS:
+        _plain(Path(project).joinpath(*rel.split("/")), Path(project) / rel)
+        os.unlink(Path(project).joinpath(*rel.split("/")))
+        return
     dfd = _dir(project, *dirs)
     try:
         os.unlink(name, dir_fd=dfd)
@@ -284,6 +495,10 @@ def unlink_in(project: Path, rel: str) -> None:
 
 
 def list_in(project: Path, rel: str) -> list[str]:
+    if IS_WINDOWS:
+        p = Path(project).joinpath(*rel.split("/"))
+        _plain(p, p)
+        return os.listdir(p)
     dfd = _dir(project, *rel.split("/"))
     try:
         return os.listdir(dfd)
@@ -293,14 +508,23 @@ def list_in(project: Path, rel: str) -> list[str]:
 
 @contextmanager
 def locked(project: Path):
+    """Hold the project's bridge lock while reading and writing its state."""
+    if IS_WINDOWS:
+        _mkdirs(project, STATE_FOLDER)
+        path = Path(project) / STATE_FOLDER / ".bridge.lock"
+        _plain(path, path)
+        with open(path, "a+") as f:
+            with file_lock(f):
+                yield
+        return
     dfd = _dir(project, STATE_FOLDER, create=True)
     try:
-        fd = os.open(".bridge.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=dfd)
+        fd = os.open(".bridge.lock", os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644, dir_fd=dfd)
     finally:
         os.close(dfd)
     with open(fd, "a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        yield
+        with file_lock(f):
+            yield
 
 
 def load(project: Path) -> dict:
@@ -400,7 +624,7 @@ def ardia_up() -> tuple[bool, str]:
         return True, ""
     try:
         r = subprocess.run([*ARDIA, "windows", "--json"], capture_output=True, text=True, timeout=30,
-                           cwd="/tmp", env=_env())
+                           cwd=_TMP, env=_env())
     except FileNotFoundError:
         return False, f"{ARDIA[0]} not found (install Ardia and turn on Settings > Plugins > Command Line)"
     except subprocess.TimeoutExpired:
@@ -456,7 +680,7 @@ class Browser:
         for attempt in range(2 if self.ardia and read_only else 1):
             try:
                 return subprocess.run(self.base + argv, capture_output=True, text=True, timeout=timeout,
-                                      cwd="/tmp", env=_env())
+                                      cwd=_TMP, env=_env())
             except subprocess.TimeoutExpired:
                 # With several Gemini tabs generating at once, Ardia can be slow to answer for a while;
                 # a read can simply be asked again.
@@ -472,7 +696,7 @@ class Browser:
         while True:
             left = int((end - time.time()) * 1000)
             r = subprocess.run(self.base + ["wait", "--fn", js, "--timeout", str(max(left, 1000))],
-                               capture_output=True, text=True, timeout=left / 1000 + 30, cwd="/tmp", env=_env())
+                               capture_output=True, text=True, timeout=left / 1000 + 30, cwd=_TMP, env=_env())
             if r.returncode == 0:
                 return
             err = (r.stderr or r.stdout).strip()
@@ -548,7 +772,7 @@ class Browser:
             targets = [t.get("targetId") for t in mine if t.get("targetId")]
             urls = [t.get("url") for t in mine if t.get("url")]
             r = subprocess.run([*ARDIA, "windows", "--json"], capture_output=True, text=True, timeout=30,
-                               cwd="/tmp", env=_env())
+                               cwd=_TMP, env=_env())
             windows = json.loads(r.stdout or "[]")
         except (ValueError, OSError, subprocess.SubprocessError):
             return False
@@ -561,7 +785,7 @@ class Browser:
         if not ids:
             return False
         r = subprocess.run([*ARDIA, "call", "activate_tab", "-p", f"tab={ids[-1]}"], capture_output=True,
-                           text=True, timeout=30, cwd="/tmp", env=_env())
+                           text=True, timeout=30, cwd=_TMP, env=_env())
         return r.returncode == 0
 
     def close_tabs(self) -> None:
@@ -647,7 +871,7 @@ def ensure_browser() -> None:
         subprocess.Popen([binary, f"--user-data-dir={prof}", "--profile-directory=Default",
                           "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={CDP_PORT}",
                           *BROWSER_ARGS, "about:blank"], env=_env(), stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
+                         stdout=subprocess.DEVNULL, stderr=err, **DETACHED)
     finally:
         os.close(err)
     for _ in range(30):
@@ -675,7 +899,7 @@ def ensure_ardia() -> None:
         err = _browser_log()
         try:
             subprocess.Popen([app], env=_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=err, start_new_session=True, cwd=str(Path.home()))
+                             stderr=err, cwd=str(Path.home()), **DETACHED)
         finally:
             os.close(err)
     for _ in range(45):
@@ -689,6 +913,8 @@ def ensure_ardia() -> None:
 
 def _ardia_exe() -> str | None:
     """The running Ardia browser's executable (…/lib/ardia/ardia), if Ardia is running."""
+    if IS_WINDOWS:   # Ardia is a Linux app; there is no /proc to scan here
+        return None
     try:
         procs = list(Path("/proc").iterdir())
     except OSError:
@@ -707,16 +933,6 @@ def _ardia_exe() -> str | None:
 
 def _ardia_running() -> bool:
     return _ardia_exe() is not None
-    for entry in procs:
-        if not entry.name.isdigit():
-            continue
-        try:
-            exe = os.path.realpath(entry / "exe")
-        except OSError:
-            continue
-        if exe.endswith("/lib/ardia/ardia"):
-            return True
-    return False
 
 
 class OutsideSandboxError(BridgeError):
@@ -734,10 +950,43 @@ def model_project_path(project: Path) -> str:
     return shown
 
 
+def _show_path(p: Path) -> str:
+    """The path as the model should see it. On Windows, Chromium's file:// pages and the shell use
+    forward slashes, and a backslash path would be a mess to read and to use in tool arguments."""
+    text = str(p)
+    return text.replace("\\", "/") if IS_WINDOWS else text
+
+
+def state_deadline():
+    """Extra fields for bridge.json's "session" so a reader inside the sandbox can work out the
+    deadline: the bridge's own time and its /proc/uptime. Only the uptime is meaningful inside the
+    sandbox (a fresh /proc there counts from boot), so hand out both and let the reader match on
+    uptime; on Windows neither matters."""
+    if IS_WINDOWS:
+        return {}
+    try:
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError):
+        return {}
+    return {"uptime": uptime}
+
+
+def submit_answer_hint(project: str, qid: str) -> str:
+    """How the model should hand in its answer, in the shell the server's run_command uses."""
+    if IS_WINDOWS:
+        return (f"run the command `agy-at-home-inbox answer {project} {qid}` in run_command with your "
+                "complete Markdown answer on its stdin, using this quoted heredoc:\n"
+                f"  agy-at-home-inbox answer {project} {qid} <<'END_OF_ANSWER'\n"
+                "  <your answer>\n"
+                "  END_OF_ANSWER")
+    return f"pipe your complete Markdown answer into the command `agy-at-home-inbox answer {project} {qid}` " \
+           "(a quoted heredoc with the delimiter END_OF_ANSWER works well)"
+
+
 def prompt_text(project: Path, qid: str, question: str, window: int) -> str:
-    project = model_project_path(project)
+    model_path = _show_path(project) if IS_WINDOWS else model_project_path(project)
     return f""" You're being consulted by another coding agent (Claude Code or similar) through files. The project it's asking about is on this computer at:
-{project}
+{model_path}
 
 Use {CONNECTOR}'s tools (list_files, read_file, search, run_command) to look at that project as much as you need to answer well. Check the actual code instead of guessing. Your tool calls are limited, so batch where you can: one run_command can run several commands at once (for example git status, git diff and cat of a few files).
 
@@ -746,8 +995,8 @@ Use {CONNECTOR}'s tools (list_files, read_file, search, run_command) to look at 
 === End of question ===
 
 How to reply (important):
-1. The other agent can't see this chat, only what you hand in. When your answer is ready, hand it in with run_command: pipe your complete Markdown answer into the command `agy-at-home-inbox answer {project} {qid}` (a quoted heredoc with the delimiter END_OF_ANSWER works well).
-""" + (f"""2. That's the only question in this session. After handing in, reply in this chat with one short line and stop. Don't change project files unless the question explicitly asks you to, and leave the {STATE_FOLDER} folder alone.""" if window <= 0 else f"""2. That command saves the answer, then waits up to 90 seconds for a follow-up question and prints one of: QUESTION (research it and hand in the answer the same way, using the new question id), NO_QUESTION (run `agy-at-home-inbox wait {project}` with run_command to keep waiting), or SESSION_OVER (stop and reply in this chat with one short line).
+1. The other agent can't see this chat, only what you hand in. When your answer is ready, hand it in with run_command: {submit_answer_hint(model_path, qid)}.
+""" + (f"""2. That's the only question in this session. After handing in, reply in this chat with one short line and stop. Don't change project files unless the question explicitly asks you to, and leave the {STATE_FOLDER} folder alone.""" if window <= 0 else f"""2. That command saves the answer, then waits up to 90 seconds for a follow-up question and prints one of: QUESTION (research it and hand in the answer the same way, using the new question id), NO_QUESTION (run `agy-at-home-inbox wait {model_path}` with run_command to keep waiting), or SESSION_OVER (stop and reply in this chat with one short line).
 3. Keep this going for about {window} minutes, until SESSION_OVER. Don't reply in this chat between questions. Don't change project files unless a question explicitly asks you to, and leave the {STATE_FOLDER} folder alone.""")
 
 
@@ -1162,22 +1411,42 @@ def _front_tab(br: Browser):
         yield
         return
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CACHE_DIR / "ardia-front-tab.lock", "a") as f:
+    lock_path = CACHE_DIR / "ardia-front-tab.lock"
+    with open(lock_path, "a+") as f:
         start = time.time()
         while True:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
-                if time.time() - start > 600:
-                    raise RuntimeError("another chat has held Ardia's front tab for 10 minutes")
-                time.sleep(0.5)
+            if fcntl is not None:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    pass
+            else:
+                import msvcrt
+                f.seek(0, os.SEEK_END)
+                if f.tell() == 0:
+                    f.write(" ")
+                    f.flush()
+                f.seek(0)
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    pass
+            if time.time() - start > 600:
+                raise RuntimeError("another chat has held Ardia's front tab for 10 minutes")
+            time.sleep(0.5)
         if time.time() - start > 1:
             log(f"waited {time.time() - start:.0f}s for another chat to finish setting up in Ardia")
         try:
             yield
         finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(f, fcntl.LOCK_UN)
+            else:
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def _takes_front_tab(fn):
@@ -1366,19 +1635,30 @@ def _main(argv: list[str] | None = None) -> int:
         check_mcp_server()
         model_project_path(project)   # fail early if a sandboxed server can't show this folder
     d = project / STATE_FOLDER
-    for sub in ("questions", "answers"):
-        os.close(_dir(project, STATE_FOLDER, sub, create=True))
+    if IS_WINDOWS:
+        _mkdirs(project, STATE_FOLDER, "questions")
+        _mkdirs(project, STATE_FOLDER, "answers")
+    else:
+        for sub in ("questions", "answers"):
+            os.close(_dir(project, STATE_FOLDER, sub, create=True))
     try:
         if f"/{STATE_FOLDER}/questions/" not in (read_in(project, ".git/info/exclude") or ""):
-            dfd = _dir(project, ".git", "info")
-            try:
-                fd = os.open("exclude", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                             0o644, dir_fd=dfd)
-            finally:
-                os.close(dfd)
-            with open(fd, "a") as f:
-                f.write(f"\n# agy-at-home bridge\n/{STATE_FOLDER}/questions/\n/{STATE_FOLDER}/answers/\n"
-                        f"/{STATE_FOLDER}/bridge.json*\n/{STATE_FOLDER}/.bridge.lock\n")
+            exclude_lines = (f"\n# agy-at-home bridge\n/{STATE_FOLDER}/questions/\n/{STATE_FOLDER}/answers/\n"
+                             f"/{STATE_FOLDER}/bridge.json*\n/{STATE_FOLDER}/.bridge.lock\n")
+            if IS_WINDOWS:
+                exclude = project / ".git" / "info" / "exclude"
+                if exclude.exists() and not exclude.is_symlink():
+                    with open(exclude, "a", encoding="utf-8") as f:
+                        f.write(exclude_lines)
+            else:
+                dfd = _dir(project, ".git", "info")
+                try:
+                    fd = os.open("exclude", os.O_WRONLY | os.O_APPEND | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+                                 0o644, dir_fd=dfd)
+                finally:
+                    os.close(dfd)
+                with open(fd, "a") as f:
+                    f.write(exclude_lines)
     except (OSError, RuntimeError):
         pass  # no plain .git/info folder (not a repo, or a worktree where .git is a file)
 
@@ -1387,7 +1667,8 @@ def _main(argv: list[str] | None = None) -> int:
 
     def new_session(st: dict, qid: str) -> None:
         st["session"] = {"id": secrets.token_hex(4), "started": time.time(),
-                         "deadline": time.time() + a.window * 60, "heartbeat": 0}
+                         "deadline": time.time() + a.window * 60, "heartbeat": 0,
+                         **state_deadline()}
         st.setdefault("delivered", []).append(qid)
 
     with locked(project):

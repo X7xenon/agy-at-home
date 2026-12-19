@@ -6,9 +6,9 @@ Stdlib only. Nothing here prompts by itself except through the confirm function 
 from __future__ import annotations
 
 import dataclasses
+import getpass
 import json
 import os
-import pwd
 import re
 import shlex
 import shutil
@@ -19,7 +19,14 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
+try:
+    import pwd
+except ImportError:  # Windows: no pwd module
+    pwd = None  # type: ignore[assignment]
+
 from agy_at_home import config
+
+IS_WINDOWS = os.name == "nt"
 
 SERVER_UNIT = "agy-at-home-server.service"   # always the literal unit server/install.sh writes,
 TUNNEL_UNIT = "agy-at-home-tunnel.service"   # never AGY_AT_HOME_SERVER_UNIT (that may name a foreign server)
@@ -48,6 +55,11 @@ class FunnelPort:
 
 def current_user() -> str:
     """Login name of the real uid (pwd), not $USER."""
+    if pwd is None or not hasattr(os, "getuid"):
+        try:
+            return getpass.getuser()
+        except Exception:
+            return os.environ.get("USERNAME") or os.environ.get("USER") or "user"
     try:
         return pwd.getpwuid(os.getuid()).pw_name
     except KeyError:
@@ -57,7 +69,7 @@ def current_user() -> str:
 def refuse_root(command: str) -> int | None:
     """If running as root (euid 0): print why not and what to run instead, naming $SUDO_USER when set,
     and return 2. Otherwise return None. `command` is e.g. "agy-at-home setup"."""
-    if os.geteuid() != 0:
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
         return None
     sudo_user = os.environ.get("SUDO_USER", "").strip()
     if sudo_user and sudo_user != "root":
