@@ -309,6 +309,18 @@ agy-at-home config zed     # Zed
 agy-at-home config all     # both
 ```
 
+On Windows, `agy-at-home config t3` prints an extensionless `commandPath`
+(`bin\agy-at-home`). Editors that spawn the command directly cannot execute that file, so point them
+at the server venv's `python.exe` and pass the launcher as an argument:
+
+```json
+"commandPath": "C:\\Users\\<you>\\agy-at-home\\server\\.venv\\Scripts\\python.exe",
+"commandArgs": ["-I", "C:\\Users\\<you>\\agy-at-home\\bin\\agy-at-home", "acp"]
+```
+
+The same applies to Zed. The ACP server reads stdin on a worker thread on Windows, so a redirected or
+piped stdin works.
+
 `agy-at-home acp` is also the default when stdin is not a TTY, so an editor that pipes JSON-RPC to
 the process just works.
 

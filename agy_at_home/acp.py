@@ -218,12 +218,22 @@ async def handle(msg: dict) -> None:
 
 
 async def serve() -> None:
-    loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader(limit=64 * 1024 * 1024)
-    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     tasks: set[asyncio.Task] = set()
+    reader: asyncio.StreamReader | None = None
+    if os.name != "nt":
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader(limit=64 * 1024 * 1024)
+        await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+
+    async def next_line() -> bytes:
+        # Windows' Proactor loop cannot attach a redirected stdin pipe (anonymous pipes have no
+        # IOCP support), so read the line on a worker thread instead of connect_read_pipe.
+        if reader is None:
+            return await asyncio.to_thread(sys.stdin.buffer.readline)
+        return await reader.readline()
+
     while True:
-        line = await reader.readline()
+        line = await next_line()
         if not line:
             break
         try:
