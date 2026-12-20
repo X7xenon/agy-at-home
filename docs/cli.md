@@ -19,7 +19,8 @@ Run `agy-at-home --help` for the grouped overview, or `agy-at-home help <command
 | | [`account`](#account) | Show, verify/set, or reset the Google account |
 | | [`model`](#model) | Show or set the default Gemini model |
 | | [`connector`](#connector) | Show MCP URL and setup steps, or rename the connector |
-| **Server & tunnel** | [`server`](#server) | Control the MCP server systemd user service |
+| **Server & tunnel** | [`start`](#start) | Start the MCP server and tunnel together in the foreground (Windows-friendly) |
+| | [`server`](#server) | Control the MCP server systemd user service |
 | | [`tunnel`](#tunnel) | Inspect or bring up the public HTTPS tunnel |
 | | [`logs`](#logs) | View server, browser, or setup tunnel logs |
 | **Maintenance** | [`update`](#update) | Update to the latest release (or `--check`) |
@@ -326,6 +327,31 @@ agy-at-home connector name "Work Laptop"
 ---
 
 ## Server & tunnel
+
+### `start`
+
+```bash
+agy-at-home start [--provider ngrok|cloudflared] [--port PORT]
+```
+
+Starts the public HTTPS tunnel and the MCP server together in the foreground, waits for local and public `/health`, prints the connector URL, and stops both on Ctrl+C. Designed for Windows, where there is no systemd user unit; it also cleans up pids from earlier `start-server.ps1`/`start-tunnel.ps1` runs.
+
+- `--provider NAME`: tunnel program: `ngrok` (default) or `cloudflared`.
+- `--port PORT`: server port (default: `PORT` in `server.env`, else `8791`).
+- The public URL comes from `PUBLIC_URL` in `server.env` when set, and is otherwise taken from the tunnel (with a note to update `PUBLIC_URL`).
+- Logs go to `server.log`, `server.out.log`, `tunnel.log`, and `tunnel.out.log` under `<STATE_DIR>`.
+
+**Examples:**
+
+```bash
+agy-at-home start
+agy-at-home start --provider cloudflared
+agy-at-home start --port 8791
+```
+
+**Exit codes:** `1` startup failed or a child process exited, `2` usage error, `130` stopped with Ctrl+C.
+
+---
 
 ### `server`
 

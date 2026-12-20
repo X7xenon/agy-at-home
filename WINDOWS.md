@@ -48,10 +48,11 @@ Things that catch people out, in order of frequency:
 
 ## What is different on Windows
 
-- The MCP server is a normal process (no systemd user unit). It is started by hand; see
-  `server/start-server.ps1`.
+- The MCP server and public tunnel are ordinary foreground processes (no systemd user unit).
+  `agy-at-home start` starts both together, prints the connector URL, and stops both on Ctrl+C.
+  The separate `server/start-server.ps1` and `server/start-tunnel.ps1` remain available.
 - The public URL comes from a tunnel you bring up yourself; `server/start-tunnel.ps1` starts one and
-  prints the connector URL. Options:
+  prints the connector URL (`agy-at-home start` wraps it). Options:
   - **ngrok** (default): needs a one-time authtoken you add yourself
     (`ngrok config add-authtoken <TOKEN>`). The free plan reuses one static dev domain
     (`<name>.ngrok-free.dev`), so the URL is stable across restarts.
@@ -105,16 +106,19 @@ Things that catch people out, in order of frequency:
    - `%USERPROFILE%\.config\agy-at-home\config` (client/bridge settings; see `config.example`)
    - `%USERPROFILE%\.config\agy-at-home\server.env` (server settings; `PUBLIC_URL`, `PORT`,
      `STATE_DIR`, `ACCESS=full`, `AGY_AT_HOME_BASH`, `PATH`)
-4. Launchers: copy `agy-at-home.cmd`, `agy-at-home-inbox.cmd`, `agy-at-home` and
+4. Launchers: copy `agy-at-home.ps1`, `agy-at-home.cmd`, `agy-at-home-inbox.cmd`, `agy-at-home` and
    `agy-at-home-inbox` from `bin/` into `%USERPROFILE%\.local\bin` (on PATH), adjusting
-   `AGY_ROOT` if the repo is not at `%USERPROFILE%\agy-at-home`.
-5. Server + tunnel:
+   `AGY_ROOT` if the repo is not at `%USERPROFILE%\agy-at-home`. In PowerShell the `.ps1` launcher
+   takes precedence over the `.cmd` shim, so typing `agy-at-home` avoids cmd.exe's batch prompt on
+   Ctrl+C.
+5. Start it in a PowerShell window you keep open:
    ```powershell
-   cd $env:USERPROFILE\agy-at-home
-   .\server\start-tunnel.ps1                            # ngrok; prints the public + connector URL
-   .\server\start-server.ps1                            # reads PUBLIC_URL from server.env
+   agy-at-home start
    ```
-   Put the tunnel's public URL into `PUBLIC_URL` in `server.env` before starting the server.
+   It starts the public tunnel and the MCP server together, waits until both are healthy, prints the
+   connector URL, and stops both when you press Ctrl+C. Put the tunnel's public URL into `PUBLIC_URL`
+   in `server.env` before the first start. Manual alternative: run `.\server\start-server.ps1` first,
+   then `.\server\start-tunnel.ps1` (both from the repo root).
 6. Sign in to Google once in the bridge's browser profile:
    ```powershell
    agy-at-home browser open
@@ -145,7 +149,8 @@ To change it:
 
 ```powershell
 agy-at-home server passphrase "a new passphrase"
-.\server\start-server.ps1          # the server only reads it at startup
+# then stop the agy-at-home start window with Ctrl+C and run `agy-at-home start` again
+# the server only reads the passphrase at startup
 ```
 
 Lockouts, so you know what a failure means:
@@ -184,6 +189,14 @@ at Home clicks "Allow once" for you.
 
 ## Daily use
 
+Open a PowerShell window and start everything; keep that window open while you work:
+
+```powershell
+agy-at-home start                               # MCP server + tunnel; Ctrl+C stops both
+```
+
+In another terminal:
+
 ```powershell
 agy-at-home status                              # setup, server, tunnel, browser, account, model
 agy-at-home ask -q -C C:\path\to\project "why does the build fail?"
@@ -216,15 +229,27 @@ Use it from OpenCode (or any agent) through the bundled skill: `skills/agy-at-ho
 
 ## Keeping the server and tunnel alive
 
-There is no systemd unit. The server and the tunnel are ordinary background processes:
+There is no systemd unit. The easy way is one foreground command in a PowerShell window you keep
+open:
 
-- Tunnel: `.\server\start-tunnel.ps1` (ngrok). Stop it with `Stop-Process -Name ngrok`.
+```powershell
+agy-at-home start
+```
+
+It starts ngrok (or `--provider cloudflared`), then the MCP server, waits for local and public
+`/health`, prints the connector URL, and watches both children. Press Ctrl+C once and both are
+stopped and their pid files removed. Use `--port N` to override the port. Logs go to
+`%USERPROFILE%\.local\state\agy-at-home\` (`server.log`, `tunnel.log`).
+
+The separate scripts still work for manual control:
+
 - Server: `.\server\start-server.ps1`. It reads `%USERPROFILE%\.config\agy-at-home\server.env`,
-  polls `/health` for up to 30 seconds, and prints the pid and the connector URL.
+  polls `/health` for up to 30 seconds, and prints the pid and the connector URL. Run it before the
+  tunnel script (the tunnel script checks that the server answers).
+- Tunnel: `.\server\start-tunnel.ps1` (ngrok). Stop it with `Stop-Process -Name ngrok`.
 
-A server started from an agent/automation shell may be reaped when that shell closes. Run both in a
-terminal window you keep open, or register a logon task that runs `start-tunnel.ps1` and then
-`start-server.ps1`.
+A server started from an agent/automation shell may be reaped when that shell closes. Keep an
+`agy-at-home start` window open, or register a logon task that runs it.
 
 Health checks:
 
@@ -245,12 +270,13 @@ curl.exe -s -H "ngrok-skip-browser-warning: 1" https://<your-host>/health
 | `Login is locked for about N more minutes.` | 10 wrong passphrases in 15 minutes | Wait it out |
 | Connector not listed in Gemini | Account does not meet Google's requirements, or the app was not saved | Check warning 2 (personal, US, 18+, Activity on, English); redo the six screens |
 | `ask` exits 6 | Connector name not found in Gemini's `@` menu | Run `agy-at-home connector`; confirm the app name matches `AGY_AT_HOME_CONNECTOR` |
-| `ask` exits 8, or `/health` fails | Server or tunnel stopped | Start `start-tunnel.ps1` then `start-server.ps1` |
+| `ask` exits 8, or `/health` fails | Server or tunnel stopped | Run `agy-at-home start` (or `.\server\start-server.ps1` then `.\server\start-tunnel.ps1`) |
 | Public `/health` shows an ngrok warning page | Free-plan browser interstitial (`ERR_NGROK_6024`) | Open it once in a browser, or send `ngrok-skip-browser-warning: 1`; API clients are unaffected |
 | Connector sign-in redirects to a stale host | `PUBLIC_URL` does not match the live tunnel | Set `PUBLIC_URL` in `server.env`, restart the server, update the connector URL |
-| `agy-at-home` not found | `%USERPROFILE%\.local\bin` not on PATH | Use the full path to `agy-at-home.cmd`, or add the folder to PATH |
-| Server says it started but dies later | It was launched from a shell that closed | Run it in a terminal you keep open, or use a logon task |
-| `server status/start/stop` refuses on Windows | There is no systemd here | Use `server\start-server.ps1` and `server\start-tunnel.ps1`; only `server passphrase` maps to the CLI |
+| `agy-at-home` not found | `%USERPROFILE%\.local\bin` not on PATH or the launcher was not copied | Copy `bin\agy-at-home.ps1` (and the other launchers) to `%USERPROFILE%\.local\bin`, or add that folder to PATH |
+| Server says it started but dies later | It was launched from a shell that closed | Run `agy-at-home start` in a terminal you keep open, or use a logon task |
+| `server status/start/stop` refuses on Windows | There is no systemd here | Use `agy-at-home start` (or `server\start-server.ps1` and `server\start-tunnel.ps1`); only `server passphrase` maps to the CLI |
+| Ctrl+C in a `agy-at-home.cmd` wrapper asks Terminate batch job | PowerShell picked the `.cmd` shim instead of the `.ps1` launcher | Copy `bin\agy-at-home.ps1` to `%USERPROFILE%\.local\bin` so `agy-at-home` resolves to it |
 
 ---
 

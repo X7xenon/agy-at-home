@@ -608,6 +608,32 @@ Exit codes:
   2  usage error
 """
 
+HELP_START = """Usage:
+  agy-at-home start [--provider ngrok|cloudflared] [--port PORT]
+
+Start the MCP server and public HTTPS tunnel together in the foreground.
+Keep this window open; press Ctrl+C once to stop both. This is the simple
+Windows workflow (there is no systemd user service to manage).
+
+The tunnel URL is read from PUBLIC_URL in server.env (or taken from the
+tunnel when PUBLIC_URL is not set). T3 Code can use the AGY at Home provider
+while this command runs.
+
+Options:
+  --provider NAME   tunnel program: ngrok (default) or cloudflared
+  --port PORT       server port (default: PORT in server.env, else 8791)
+
+Examples:
+  agy-at-home start
+  agy-at-home start --provider cloudflared
+  agy-at-home start --port 8791
+
+Exit codes:
+  1  startup failed or a child process exited
+  2  usage error
+  130  stopped with Ctrl+C
+"""
+
 HELP_LOGS = """Usage:
   agy-at-home logs [server|browser|setup] [-n N] [-f]
 
@@ -786,6 +812,12 @@ COMMANDS: dict[str, CommandSpec] = {
         commands.cmd_connector,
     ),
     # Server & tunnel
+    "start": CommandSpec(
+        "Server & tunnel",
+        "start server + tunnel in the foreground (Ctrl+C stops both)",
+        HELP_START,
+        commands.cmd_start,
+    ),
     "server": CommandSpec(
         "Server & tunnel",
         "control the MCP server (status|start|stop|restart|logs|passphrase)",
@@ -864,6 +896,7 @@ def format_overview() -> str:
         "Examples:",
         '  agy-at-home setup                        # first-time guided setup',
         '  agy-at-home status                       # check server, tunnel, browser, and settings',
+        '  agy-at-home start                        # start server + tunnel; Ctrl+C stops both',
         '  agy-at-home ask "why does build fail?"   # ask Gemini about the current folder',
         '  agy-at-home browser use brave-browser    # switch to another Chromium browser',
         "",

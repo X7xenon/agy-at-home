@@ -645,5 +645,44 @@ class TunnelConfigLogsCompletionVersionTest(unittest.TestCase):
             fake_update.main.assert_called_once_with(["--check"])
 
 
+class StartCommandTest(unittest.TestCase):
+    def test_ctrl_c_stops_children_and_removes_server_pid(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        tmp = Path(tempfile.mkdtemp())
+        state_dir = tmp / "state"
+        info = {
+            "env": {
+                "PUBLIC_URL": "https://example.test",
+                "PORT": "8791",
+                "STATE_DIR": str(state_dir),
+            },
+            "env_file": str(tmp / "server.env"),
+        }
+        server = mock.Mock()
+        server.pid = 111
+        server.poll.return_value = None
+        tunnel = mock.Mock()
+        tunnel.pid = 222
+        tunnel.poll.return_value = None
+        with mock.patch.object(commands.config, "server_install", return_value=info), \
+             mock.patch.object(commands, "_server_python", return_value=sys.executable), \
+             mock.patch.object(commands, "_stop_pid", return_value=False), \
+             mock.patch.object(commands, "_windows_pid_listening_on", return_value=None), \
+             mock.patch.object(commands, "_start_tunnel", return_value=(tunnel, "https://example.test")), \
+             mock.patch.object(commands, "_start_popen", return_value=server), \
+             mock.patch.object(commands, "_wait_healthy", return_value=(True, '{"ok":true}')), \
+             mock.patch.object(commands, "_stop_proc_tree", side_effect=[True, True]) as stop_tree, \
+             mock.patch.object(commands.time, "sleep", side_effect=KeyboardInterrupt):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = commands.cmd_start([])
+        self.assertEqual(rc, 130)
+        self.assertIn("Stopping", out.getvalue())
+        self.assertEqual([c.args[0] for c in stop_tree.call_args_list], [tunnel, server])
+        self.assertFalse((state_dir / "server.pid").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

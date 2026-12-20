@@ -12,6 +12,8 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -1222,6 +1224,453 @@ def cmd_server(argv: list[str]) -> int:
     return 2
 
 
+# ---------------------------------------------------------------- start (foreground server + tunnel)
+
+
+class _StartError(RuntimeError):
+    pass
+
+
+_START_CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+def _parse_port(raw: str | None, default: int) -> int:
+    try:
+        return int(str(raw).strip()) if raw else default
+    except ValueError:
+        return default
+
+
+def _read_pid_file(path: Path) -> int | None:
+    try:
+        raw = path.read_text(encoding="ascii", errors="ignore").strip()
+    except OSError:
+        return None
+    if not raw.isdigit():
+        return None
+    pid = int(raw)
+    return pid if pid > 0 else None
+
+
+def _stop_pid(pid: int) -> bool:
+    """Stop a process (Windows: its whole process tree). True if something was stopped."""
+    if system.IS_WINDOWS:
+        try:
+            r = subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                               capture_output=True, timeout=15)
+            return r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except OSError:
+        return False
+
+
+def _stop_pid_from_file(pid_file: Path, allowed_names: set[str]) -> int | None:
+    """Stop the pid recorded in pid_file if it still looks like our program (avoids stale-pid reuse)."""
+    pid = _read_pid_file(pid_file)
+    if not pid:
+        return None
+    if system.IS_WINDOWS and _windows_process_name(pid).lower() not in allowed_names:
+        return None
+    return pid if _stop_pid(pid) else None
+
+
+def _stop_proc_tree(proc: subprocess.Popen | None) -> bool:
+    if proc is None or proc.poll() is not None:
+        return False
+    if system.IS_WINDOWS:
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        if system.IS_WINDOWS:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        else:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    return True
+
+
+def _start_popen(cmd: list[str], *, stdout: Any, stderr: Any,
+                 env: dict[str, str] | None = None, cwd: str | None = None) -> subprocess.Popen:
+    """Start a child in its own process group so Ctrl+C is handled by the parent's cleanup
+    (the child does not die half-way before the parent kills its whole tree)."""
+    kwargs: dict[str, Any] = dict(stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                                  env=env, cwd=cwd)
+    if system.IS_WINDOWS:
+        kwargs["creationflags"] = _START_CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(cmd, **kwargs)
+
+
+def _windows_pid_listening_on(port: int) -> int | None:
+    try:
+        r = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+            if parts[1].rsplit(":", 1)[-1] == str(port):
+                try:
+                    return int(parts[4])
+                except ValueError:
+                    pass
+    return None
+
+
+def _windows_process_name(pid: int) -> str:
+    try:
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                           capture_output=True, text=True, timeout=10)
+        first = r.stdout.strip().split(",")[0].strip().strip('"')
+        return first if first.lower().endswith(".exe") else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _find_exe(name: str, extras: list[Path] | None = None) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    candidates: list[Path] = list(extras or [])
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.insert(0, Path(local) / name / f"{name}.exe")
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _tail_file(path: Path, lines: int = 10) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(text[-lines:])
+
+
+def _read_text_quiet(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _http_health(url: str, timeout: float = 5.0, proxy: bool = False) -> tuple[int, str]:
+    if proxy:
+        opener = urllib.request.build_opener()
+    else:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={
+        "User-Agent": f"agy-at-home/{VERSION}",
+        "Accept": "application/json",
+        "ngrok-skip-browser-warning": "1",
+    })
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return r.status, r.read(4096).decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+    except (OSError, ValueError) as e:
+        return 0, str(getattr(e, "reason", e))
+
+
+def _health_ok(body: str) -> bool:
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and bool(data.get("ok"))
+
+
+def _wait_healthy(url: str, timeout: float,
+                  procs: tuple[subprocess.Popen | None, ...] = (),
+                  proxy: bool = False) -> tuple[bool, str]:
+    deadline = time.monotonic() + timeout
+    last = "no response"
+    while time.monotonic() < deadline:
+        for proc in procs:
+            if proc is not None and proc.poll() is not None:
+                return False, f"process exited with code {proc.returncode}"
+        code, body = _http_health(url, timeout=2.0, proxy=proxy)
+        if code == 200 and _health_ok(body):
+            return True, body
+        last = f"HTTP {code}" if code else (body[:160] or "no response")
+        time.sleep(0.4)
+    return False, last
+
+
+def _ngrok_public_url(port: int) -> str:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open("http://127.0.0.1:4040/api/tunnels", timeout=1.5) as r:
+            data = json.load(r)
+    except (OSError, ValueError):
+        return ""
+    for tunnel in data.get("tunnels") or []:
+        if not isinstance(tunnel, dict):
+            continue
+        addr = str((tunnel.get("config") or {}).get("addr") or "")
+        url = str(tunnel.get("public_url") or "")
+        if url and addr.rsplit(":", 1)[-1] == str(port):
+            return url
+    return ""
+
+
+def _start_tunnel(provider: str, port: int, state_dir: Path) -> tuple[subprocess.Popen, str]:
+    """Start ngrok or cloudflared as a child and wait until it reports its public URL."""
+    out_path = state_dir / "tunnel.out.log"
+    log_path = state_dir / "tunnel.log"
+    pid_file = state_dir / "tunnel.pid"
+
+    if provider == "ngrok":
+        exe = _find_exe("ngrok", [Path.home() / ".local" / "bin" / "ngrok.exe"])
+        if not exe:
+            raise _StartError(
+                "ngrok not found. Install it (winget install Ngrok.Ngrok) or see "
+                "https://ngrok.com/download/windows")
+        local = os.environ.get("LOCALAPPDATA")
+        if system.IS_WINDOWS and local and not (Path(local) / "ngrok" / "ngrok.yml").is_file():
+            raise _StartError(
+                "ngrok is not authenticated.\n"
+                "  Run this once in your own terminal (do not share the token):\n"
+                "    ngrok config add-authtoken <TOKEN>\n"
+                "  Token: https://dashboard.ngrok.com/get-started/your-authtoken")
+        cmd = [exe, "http", str(port), "--log", "stdout"]
+    else:
+        exe = _find_exe("cloudflared", [Path.home() / ".local" / "bin" / "cloudflared.exe"])
+        if not exe:
+            raise _StartError(
+                "cloudflared not found. See "
+                "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/")
+        cmd = [exe, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"]
+
+    with open(out_path, "wb") as fo, open(log_path, "wb") as fe:
+        proc = _start_popen(cmd, stdout=fo, stderr=fe, cwd=str(state_dir))
+    try:
+        pid_file.write_text(str(proc.pid), encoding="ascii")
+    except OSError:
+        pass
+
+    url = ""
+    pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+    deadline = time.monotonic() + (30 if provider == "ngrok" else 40)
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise _StartError(
+                    f"{provider} exited during startup (exit code {proc.returncode}).\n"
+                    + "\n".join(x for x in (_tail_file(log_path), _tail_file(out_path)) if x))
+            if provider == "ngrok":
+                url = _ngrok_public_url(port)
+            else:
+                matches = pattern.findall(_read_text_quiet(log_path)) \
+                    or pattern.findall(_read_text_quiet(out_path))
+                if matches:
+                    url = matches[-1]
+            if url:
+                return proc, url.rstrip("/")
+            time.sleep(0.5)
+        raise _StartError(
+            f"{provider} did not report a public URL in time. See {log_path}")
+    except BaseException:
+        _stop_proc_tree(proc)
+        try:
+            pid_file.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _server_python(repo: Path) -> str:
+    cand = (repo / "server" / ".venv" / "Scripts" / "python.exe") if system.IS_WINDOWS \
+        else (repo / "server" / ".venv" / "bin" / "python")
+    return str(cand) if cand.is_file() else sys.executable
+
+
+def cmd_start(argv: list[str]) -> int:
+    """Start the MCP server and public tunnel together in the foreground; Ctrl+C stops both.
+
+    This is the one-command Windows workflow: no systemd, no separate tunnel/server scripts.
+    """
+    p = argparse.ArgumentParser(prog="agy-at-home start", add_help=False)
+    p.add_argument("--provider", choices=("ngrok", "cloudflared"), default="ngrok")
+    p.add_argument("--port", type=int, default=0)
+    try:
+        args = p.parse_args(argv)
+    except SystemExit as e:
+        return int(e.code) if isinstance(e.code, int) else 2
+
+    info = config.server_install()
+    file_env = {str(k): str(v) for k, v in (info.get("env") or {}).items()}
+    repo = Path(__file__).resolve().parent.parent
+    server_py = repo / "server" / "server.py"
+    if not server_py.is_file():
+        print(f"agy-at-home start: MCP server not found at {server_py}", file=sys.stderr)
+        return 1
+
+    state_dir = config.server_state_dir(info)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    port = args.port or _parse_port(file_env.get("PORT"), system.DEFAULT_PORT)
+    if not (1 <= port <= 65535):
+        print(f"agy-at-home start: invalid port {port}", file=sys.stderr)
+        return 2
+
+    server_pid_file = state_dir / "server.pid"
+    tunnel_pid_file = state_dir / "tunnel.pid"
+    server_out = state_dir / "server.out.log"
+    server_log = state_dir / "server.log"
+    python = _server_python(repo)
+    server_proc: subprocess.Popen | None = None
+    tunnel_proc: subprocess.Popen | None = None
+
+    def stop_children() -> None:
+        stopped = False
+        if _stop_proc_tree(tunnel_proc):
+            stopped = True
+        if _stop_proc_tree(server_proc):
+            stopped = True
+        for pid_file, proc in ((tunnel_pid_file, tunnel_proc), (server_pid_file, server_proc)):
+            if proc is not None and _read_pid_file(pid_file) == proc.pid:
+                try:
+                    pid_file.unlink()
+                except OSError:
+                    pass
+        if stopped:
+            print("Stopped.")
+
+    try:
+        # Clean up processes left by an earlier start (including start-server.ps1/start-tunnel.ps1).
+        stopped_server = _stop_pid_from_file(server_pid_file, {"python.exe", "pythonw.exe"})
+        if stopped_server:
+            print(f"Stopped previous MCP server (pid {stopped_server}).")
+        try:
+            server_pid_file.unlink()
+        except OSError:
+            pass
+        stopped_tunnel = _stop_pid_from_file(tunnel_pid_file, {"ngrok.exe", "cloudflared.exe"})
+        if stopped_tunnel:
+            print(f"Stopped previous tunnel (pid {stopped_tunnel}).")
+        try:
+            tunnel_pid_file.unlink()
+        except OSError:
+            pass
+        if args.provider == "ngrok" and system.IS_WINDOWS:
+            api_pid = _windows_pid_listening_on(4040)
+            if api_pid and api_pid != stopped_tunnel and _windows_process_name(api_pid).lower() == "ngrok.exe":
+                if _stop_pid(api_pid):
+                    print(f"Stopped previous ngrok process (pid {api_pid}).")
+                    time.sleep(0.4)
+
+        print(f"Starting {args.provider} tunnel ...")
+        tunnel_proc, tunnel_url = _start_tunnel(args.provider, port, state_dir)
+        print(f"Tunnel ready: {tunnel_url}")
+
+        configured = (file_env.get("PUBLIC_URL") or "").rstrip("/")
+        effective_public = tunnel_url
+        if configured and configured != tunnel_url:
+            print(f"Note: server.env PUBLIC_URL is {configured}, but this tunnel is {tunnel_url}.")
+            print(f"      Using {tunnel_url} for this session; update PUBLIC_URL to make it permanent.")
+        elif not configured:
+            print(f"Note: PUBLIC_URL is not set in {info.get('env_file')}; using {tunnel_url} for this session.")
+
+        child_env = os.environ.copy()
+        child_env.update(file_env)
+        child_env["PORT"] = str(port)
+        child_env["PUBLIC_URL"] = effective_public
+        child_env["STATE_DIR"] = str(state_dir)
+        if not child_env.get("ACCESS"):
+            child_env["ACCESS"] = "full"   # same default as server/start-server.ps1
+
+        print("Starting MCP server ...")
+        with open(server_out, "wb") as fo, open(server_log, "wb") as fe:
+            server_proc = _start_popen([python, "-I", str(server_py)],
+                                       stdout=fo, stderr=fe, env=child_env, cwd=str(repo))
+        try:
+            server_pid_file.write_text(str(server_proc.pid), encoding="ascii")
+        except OSError:
+            pass
+
+        local_health = f"http://127.0.0.1:{port}/health"
+        ok, detail = _wait_healthy(local_health, 30, (server_proc, tunnel_proc))
+        if not ok:
+            raise _StartError(
+                f"MCP server did not answer on {local_health} ({detail}).\n"
+                + "\n".join(x for x in (_tail_file(server_log), _tail_file(server_out)) if x))
+        print(f"MCP server healthy: {local_health}")
+
+        public_health = f"{effective_public}/health"
+        ok, detail = _wait_healthy(public_health, 25, (server_proc, tunnel_proc), proxy=True)
+        if not ok:
+            raise _StartError(
+                f"public URL {public_health} did not answer ({detail}).\n"
+                f"Check the tunnel log: {state_dir / 'tunnel.log'}")
+
+        print()
+        print(f"MCP server:    {local_health} (pid {server_proc.pid})")
+        print(f"Public URL:    {effective_public}")
+        print(f"Connector URL: {effective_public}/mcp")
+        print(f"Passphrase:    agy-at-home server passphrase  (file: {state_dir / 'passphrase'})")
+        print(f"Logs:          {state_dir}")
+        print()
+        print("AGY at Home is ready. Use T3 Code (provider: AGY at Home) or `agy-at-home ask`.")
+        print("Keep this window open. Press Ctrl+C to stop the server and tunnel.")
+        sys.stdout.flush()
+
+        while True:
+            if server_proc.poll() is not None:
+                raise _StartError(
+                    f"MCP server exited unexpectedly (exit code {server_proc.returncode}).\n"
+                    + "\n".join(x for x in (_tail_file(server_log), _tail_file(server_out)) if x))
+            if tunnel_proc.poll() is not None:
+                raise _StartError(
+                    f"Tunnel exited unexpectedly (exit code {tunnel_proc.returncode}).\n"
+                    + "\n".join(x for x in (_tail_file(state_dir / "tunnel.log"),
+                                             _tail_file(state_dir / "tunnel.out.log")) if x))
+            time.sleep(0.4)
+    except KeyboardInterrupt:
+        print("\nStopping...")
+        return 130
+    except _StartError as e:
+        print(f"agy-at-home start: {e}", file=sys.stderr)
+        return 1
+    finally:
+        stop_children()
+
+
 # ---------------------------------------------------------------- logs
 
 
@@ -1311,6 +1760,7 @@ _COMPLETION_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
     "account": ("show", "use", "reset"),
     "model": config.VALID_MODELS,
     "connector": ("show", "name"),
+    "start": ("--provider", "--port"),
     "server": ("status", "start", "stop", "restart", "logs", "passphrase"),
     "tunnel": ("status", "up", "url"),
     "logs": ("server", "browser", "setup", "-n", "--lines", "-f", "--follow"),

@@ -6,16 +6,46 @@ is already set up and working.
 
 ---
 
-## 1. Before every session: is it running?
+## 1. Starting it: one command
 
-Gemini calls your MCP server from Google's servers over the public HTTPS tunnel, so three things must
-be alive:
+Gemini calls your MCP server from Google's servers over the public HTTPS tunnel, so these must be
+alive:
 
-1. the public tunnel (`server\start-tunnel.ps1`),
-2. the MCP server (`server\start-server.ps1`),
+1. the public HTTPS tunnel,
+2. the MCP server,
 3. a signed-in bridge browser profile.
 
-Check all of it in one command:
+Open a PowerShell window and run this; leave the window open while you work:
+
+```powershell
+agy-at-home start
+```
+
+It starts the tunnel (ngrok by default) and the MCP server, waits until both the local and public
+`/health` endpoints answer, prints the connector URL, and watches both processes. Press **Ctrl+C**
+once to stop the server and the tunnel together; stale pids from earlier `start-server.ps1` /
+`start-tunnel.ps1` runs are cleaned up first.
+
+Expected output (port and pid values differ):
+
+```text
+Tunnel ready: https://<name>.ngrok-free.dev
+MCP server healthy: http://127.0.0.1:8791/health
+
+MCP server:    http://127.0.0.1:8791/health (pid 1234)
+Public URL:    https://<name>.ngrok-free.dev
+Connector URL: https://<name>.ngrok-free.dev/mcp
+Passphrase:    agy-at-home server passphrase  (file: ...\passphrase)
+Logs:          C:\Users\<you>\.local\state\agy-at-home
+
+AGY at Home is ready. Use T3 Code (provider: AGY at Home) or `agy-at-home ask`.
+Keep this window open. Press Ctrl+C to stop the server and tunnel.
+```
+
+In PowerShell, typing `agy-at-home` runs `bin\agy-at-home.ps1` (copy it to `%USERPROFILE%\.local\bin`;
+it takes precedence over the `.cmd` shim), so Ctrl+C has no cmd.exe "Terminate batch job" prompt.
+
+Check the whole setup in another terminal:
 
 ```powershell
 agy-at-home status
@@ -46,12 +76,13 @@ agy-at-home doctor
 agy-at-home doctor --live      # sends a real one-word question end to end
 ```
 
-If the server or tunnel is down, start them in a terminal you keep open:
+If the server or tunnel is down, run `agy-at-home start` again. The manual scripts still work as
+a fallback (server first, then tunnel; both from the repo root):
 
 ```powershell
 cd $env:USERPROFILE\agy-at-home
-.\server\start-tunnel.ps1
 .\server\start-server.ps1
+.\server\start-tunnel.ps1
 ```
 
 ---
@@ -151,12 +182,25 @@ agy-at-home ask -q -C C:\src\my-app "list the TODOs" > todos.txt
 | `5` | Model not available on this account's plan. | Drop `-m`, or use `-m auto`. |
 | `6` | Connector missing from Gemini's `@` menu. | Run `agy-at-home connector` and re-add it. |
 | `7` | Usage limit reached. | Wait for the quota to reset. |
-| `8` | MCP server or tunnel is down. | Restart `start-tunnel.ps1` and `start-server.ps1`. |
+| `8` | MCP server or tunnel is down. | Run `agy-at-home start` (or manually `.\server\start-server.ps1` then `.\server\start-tunnel.ps1`). |
 | `130` | Interrupted with Ctrl-C. | Retry if needed. |
 
 ---
 
 ## 3. Everyday commands
+
+### start
+
+```powershell
+agy-at-home start                          # ngrok (default) + server, foreground
+agy-at-home start --provider cloudflared   # cloudflared tunnel instead of ngrok
+agy-at-home start --port 8791              # override PORT from server.env
+```
+
+Starts the tunnel and MCP server together, waits until local and public `/health` answer, prints the
+connector URL, and stops both on Ctrl+C. Keep the window open while using Gemini, T3 Code, OpenCode,
+or `agy-at-home ask`. Logs are written to `server.log`, `server.out.log`, `tunnel.log`, and
+`tunnel.out.log` in `%USERPROFILE%\.local\state\agy-at-home\`.
 
 ### status
 
@@ -221,7 +265,8 @@ agy-at-home server passphrase                 # print the connector passphrase
 agy-at-home server passphrase "new value"     # change it (restart the server afterwards)
 ```
 
-Use `server\start-server.ps1` for start/stop/restart and `server\start-tunnel.ps1` for the tunnel.
+Use `agy-at-home start` to run the server and tunnel together. For only the server use
+`server\start-server.ps1`; for only the tunnel use `server\start-tunnel.ps1` (start the server first).
 
 ### tunnel
 
@@ -295,7 +340,8 @@ never ask for or print the passphrase.
 
 ## 5. Using it from an editor (ACP)
 
-AGY at Home speaks the Agent Client Protocol, so editors can use it as an external agent.
+AGY at Home speaks the Agent Client Protocol, so editors can use it as an external agent. Keep
+`agy-at-home start` running in its own PowerShell window so the MCP server and tunnel are up.
 
 ```powershell
 agy-at-home acp
@@ -319,7 +365,8 @@ at the server venv's `python.exe` and pass the launcher as an argument:
 ```
 
 The same applies to Zed. The ACP server reads stdin on a worker thread on Windows, so a redirected or
-piped stdin works.
+piped stdin works. While `agy-at-home start` is running, open T3 Code, pick **AGY at Home** as the
+provider, and send a prompt; closing the `start` window or pressing Ctrl+C stops the server it uses.
 
 `agy-at-home acp` is also the default when stdin is not a TTY, so an editor that pipes JSON-RPC to
 the process just works.
@@ -405,7 +452,7 @@ git diff | agy-at-home ask -q -m deep "look for injection, authz and secret-hand
 
 | Symptom | Fix |
 |---|---|
-| `ask` exits `8` | Start the tunnel, then the server: `.\server\start-tunnel.ps1`, `.\server\start-server.ps1`. |
+| `ask` exits `8` | Server or tunnel is down: run `agy-at-home start` (or `.\server\start-server.ps1` then `.\server\start-tunnel.ps1`). |
 | `ask` exits `6` | Run `agy-at-home connector`; re-add or rename the app in Gemini. |
 | `ask` exits `5` | Use `-m auto` or drop `-m`. |
 | `ask` exits `3` | Run `agy-at-home doctor`; confirm the connector is attached in a chat. |
