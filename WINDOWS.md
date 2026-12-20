@@ -7,6 +7,9 @@ server as an ordinary user process and routes the model's `run_command` through 
 - Repo (this branch): https://github.com/X7xenon/agy-at-home (default branch `windows`)
 - Upstream: https://github.com/Wizhill05/agy-at-home
 
+For day-to-day usage — `ask` options and examples, OpenCode and editor integration, exit codes and
+common workflows — see [docs/windows-usage.md](docs/windows-usage.md).
+
 ---
 
 ## Read this first: warnings
