@@ -56,6 +56,8 @@ agy-at-home config t3                     # prints the T3 Code provider entry (o
 
 Requirements: Linux with systemd, Python 3.10+ for the agent/CLI (standard library only), `uv` (Python 3.12+) and `bubblewrap` for the server, Node.js 18+ for `agent-browser`, a Chromium-based browser, and a personal Google account (18+, US, Gemini Apps History on, English) with custom connectors in the Gemini web app. Without a paid Google AI plan, only `auto` mode is available (no Task mode); the default model, `best`, uses Auto on such accounts by itself.
 
+**Windows:** a native port (no systemd, no bubblewrap) lives on the `windows` branch. See [WINDOWS.md](WINDOWS.md) for setup, the Gemini connector, warnings and troubleshooting.
+
 ## Let an agent set it up
 
 Paste this prompt into any coding agent (opencode free models, Claude Code, Codex, etc.):
